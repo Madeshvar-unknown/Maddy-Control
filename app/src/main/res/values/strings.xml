@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MaddyControl</string>
+    <string name="accessibility_service_label">MaddyControl</string>
+    <string name="accessibility_service_description">Lets MaddyControl read the screen and perform taps, swipes and quick-setting toggles on your behalf.</string>
+</resources>
