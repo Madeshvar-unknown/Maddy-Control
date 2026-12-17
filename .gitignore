@@ -4,6 +4,11 @@ build/
 app/build/
 local.properties
 
+# Rust
+rust/target/
+# cargo-ndk output; CI (and `cargo ndk`) regenerate these from rust/
+app/src/main/jniLibs/
+
 # Kotlin
 .kotlin/
 

@@ -1,8 +1,8 @@
 # MaddyControl
 
-Minimal native Android shell for the OPPO K13. Kotlin only, no AndroidX, no third-party
-libraries. Phase 1 proves the foundation: an accessibility service that can read the screen
-and inject taps, swipes and quick-setting toggles.
+Minimal native Android shell for the OPPO K13. Kotlin UI, no AndroidX, no third-party
+libraries, plus a small Rust core (`rust/`) that parses commands and talks to a local
+`llama-server`. Phase 1 proves the accessibility foundation; Phase 2 makes it conversational.
 
 - Package: `com.maddy.control`
 - `compileSdk` / `targetSdk` 35, `minSdk` 26, ABI filter `arm64-v8a`
@@ -17,11 +17,18 @@ The workflow `.github/workflows/build-apk.yml` runs on every push to `main` and 
 2. Open **Actions → Build APK → Run workflow** (or just push).
 3. Download the `MaddyControl-debug-apk` artifact: `app/build/outputs/apk/debug/app-debug.apk`.
 
-Local build (optional, needs JDK 17 and an Android SDK with platform 35):
+Local build (optional, needs JDK 17, Android SDK platform 35 + NDK 27, Rust with
+`aarch64-linux-android`, and `cargo-ndk`):
 
 ```bash
+rustup target add aarch64-linux-android
+cargo install cargo-ndk
+cargo ndk -t arm64-v8a -o app/src/main/jniLibs build --release --manifest-path rust/Cargo.toml
 ./gradlew assembleDebug
 ```
+
+The Gradle step alone produces an APK without the native library; the bridge then reports
+"unavailable" and every Phase 1 button still works.
 
 ## Install and enable on the K13
 
@@ -44,6 +51,60 @@ ColorOS only offers the option after the app has asked for accessibility.
 
 Also allow **auto-start / don't optimize battery** for MaddyControl (Settings → Battery →
 App battery management) if you want the service to survive ColorOS's background killing.
+
+## Phase 2 — local agent
+
+`libmaddy_core.so` (built from `rust/` with `cargo-ndk`) exposes two JNI calls to
+`MaddyBridge.kt`:
+
+- `processInput(text)` runs the deterministic parser first. Device commands return JSON
+  immediately; everything else is forwarded to `llama-server` on
+  `http://127.0.0.1:8080/v1/chat/completions` with a 15 s timeout.
+- `checkServer()` polls `http://127.0.0.1:8080/health` (2 s timeout) for the dashboard dot.
+
+The parser understands contrastive negation, so "turn off Bluetooth not Wi-Fi" only touches
+Bluetooth and "turn on Wi-Fi, don't touch Bluetooth" only touches Wi-Fi. It also tolerates
+common STT spellings (`wi fi`, `blue tooth`, `flash light`).
+
+### Run the model on the phone
+
+1. Install Termux (F-Droid) and, inside it,
+   `pkg install llama-cpp` (or build llama.cpp from source).
+2. Put a small GGUF model on the device and start the server:
+
+   ```bash
+   llama-server -m ~/models/qwen2.5-1.5b-instruct-q4_k_m.gguf --port 8080 -c 2048
+   ```
+
+3. Open MaddyControl. Within ~5 s the second status row shows
+   `llama-server · ONLINE` (red `OFFLINE` when the server is stopped). Requests are plain
+   HTTP to loopback, which the manifest allows via `android:usesCleartextTraffic="true"`.
+
+Without the server the app still works: every direct device command is answered locally,
+and chat questions show a clean "local model is offline" reply instead of hanging.
+
+### Phase 2 checks
+
+Type into the box and press **Send** (or the keyboard send key):
+
+| Input | Expected |
+| --- | --- |
+| `turn off Bluetooth not Wi-Fi` | Only Bluetooth changes; reply says so. |
+| `turn on Wi-Fi, don't touch Bluetooth` | Only Wi-Fi changes. |
+| `toggle flashlight` | Torch flips next to the reply. |
+| `open YouTube` / `open the camera` | Launches the app by package name. |
+| `go home` / `press back` | Global navigation action. |
+| `tap Send` / `click the Allow button` | Clicks the matching label on screen. |
+| `dump the screen` | Fills the SCREEN DUMP box below. |
+| `how do I save battery?` | Forwarded to llama-server; answer appears under the input. |
+
+Notes:
+
+- Radio toggles still click Quick Settings tiles (Android 10+ blocks silent radio writes),
+  so the tile label must match the phone's display language.
+- `open camera` maps to `com.oppo.camera`. If your K13 exposes a different camera package,
+  adjust `APP_ALIASES` in `rust/src/parser.rs`.
+- `cargo test --manifest-path rust/Cargo.toml` runs the parser and JSON tests on the host.
 
 ## Phase 1 checks
 
@@ -74,6 +135,14 @@ Things to know:
   `dumpScreen`, `toggleQuickSettingTile`.
 - `app/src/main/java/com/maddy/control/DeviceActions.kt` — `launchApp`, `setTorch`,
   `setVolumePercent`, `openSettingsPanel`.
-- `app/src/main/java/com/maddy/control/MainActivity.kt` — the test dashboard, built in code
-  with framework widgets only.
+- `app/src/main/java/com/maddy/control/MaddyBridge.kt` — JNI declarations for
+  `libmaddy_core.so` (`processInput`, `checkServer`).
+- `app/src/main/java/com/maddy/control/MainActivity.kt` — status rows, command box and the
+  Phase 1 test dashboard, built in code with framework widgets only.
+- `rust/src/parser.rs` — deterministic parser, contrastive negation, app aliases, tests.
+- `rust/src/llm.rs` — loopback HTTP client for llama-server (`ask_llama`,
+  `check_llama_health`), TLS disabled.
+- `rust/src/lib.rs` — JNI exports consumed by `MaddyBridge`.
 - `app/src/main/res/xml/accessibility_service_config.xml` — window-content and gesture flags.
+- `.github/workflows/build-apk.yml` — installs NDK + Rust, builds the `.so` into
+  `app/src/main/jniLibs`, then assembles and uploads the APK.
