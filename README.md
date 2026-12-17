@@ -101,7 +101,9 @@ Type into the box and press **Send** (or the keyboard send key):
 Notes:
 
 - Radio toggles still click Quick Settings tiles (Android 10+ blocks silent radio writes),
-  so the tile label must match the phone's display language.
+  so the Wi-Fi / Mobile data tile label must match the phone's display language. Bluetooth
+  is toggled by opening Bluetooth settings and clicking its header switch, because the
+  ColorOS Bluetooth pill opens settings from every reachable tap area.
 - `open camera` maps to `com.oppo.camera`. If your K13 exposes a different camera package,
   adjust `APP_ALIASES` in `rust/src/parser.rs`.
 - `cargo test --manifest-path rust/Cargo.toml` runs the parser and JSON tests on the host.
@@ -116,7 +118,8 @@ refreshed every second) and these buttons:
 | Open Accessibility Settings | Jump to the system toggle. |
 | Test Tap Center | `dispatchGesture` tap in the middle of the screen after a 2 s delay. |
 | Toggle Flashlight | `CameraManager.setTorchMode` without the accessibility service. |
-| Toggle Wi-Fi Tile / Bluetooth Tile | Opens Quick Settings, clicks the matching tile by label, presses Back. |
+| Toggle Wi-Fi Tile | Opens Quick Settings, taps the matching tile, presses Back. |
+| Toggle Bluetooth (Settings) | Opens Bluetooth settings, clicks the header switch, presses Back. |
 | Dump Screen JSON | Shows the active window's visible nodes as compact JSON in the monospace box. |
 
 Things to know:

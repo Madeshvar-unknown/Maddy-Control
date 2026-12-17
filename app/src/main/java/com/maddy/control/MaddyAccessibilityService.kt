@@ -6,6 +6,7 @@ import android.content.Intent
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
+import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONArray
@@ -15,8 +16,9 @@ import org.json.JSONObject
  * Single accessibility service for Phase 1. It proves that MaddyControl can read the
  * screen, click by label, and inject taps/swipes on the device.
  *
- * All methods may be called from any thread. [toggleQuickSettingTile] blocks while it
- * waits for the Quick Settings panel, so call it off the main thread.
+ * All methods may be called from any thread. [toggleQuickSettingTile] and
+ * [toggleBluetoothViaSettings] block while they wait for the panel or the settings
+ * screen, so call them off the main thread.
  */
 class MaddyAccessibilityService : AccessibilityService() {
 
@@ -142,8 +144,15 @@ class MaddyAccessibilityService : AccessibilityService() {
      *
      * ColorOS splits wide tiles: the leading icon toggles the radio while the label
      * opens the matching settings screen, so a plain click on the label is wrong.
+     *
+     * Bluetooth is handled by [toggleBluetoothViaSettings] instead: ColorOS's pill
+     * still lands on the settings screen from the tap area we can reach.
      */
     fun toggleQuickSettingTile(label: String): Boolean {
+        if (label.equals("Bluetooth", ignoreCase = true)) {
+            return toggleBluetoothViaSettings()
+        }
+
         if (!openQuickSettings()) return false
 
         var clicked = false
@@ -186,6 +195,75 @@ class MaddyAccessibilityService : AccessibilityService() {
         return tap(center.centerX().toFloat(), center.centerY().toFloat())
     }
 
+    /**
+     * Opens Bluetooth settings, flips the header switch and returns to the previous
+     * screen. ColorOS's Quick Settings Bluetooth pill opens settings no matter where
+     * the tile is tapped, so the settings switch is the only reliable target.
+     *
+     * Blocks for about a second; call it off the main thread.
+     */
+    fun toggleBluetoothViaSettings(): Boolean {
+        val intent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (runCatching { startActivity(intent) }.isFailure) return false
+
+        val switch = findBluetoothSwitch()
+        if (switch == null) {
+            // Do not leave the user stranded on the settings screen.
+            pressBack()
+            return false
+        }
+
+        val clicked = switch.performAction(AccessibilityNodeInfo.ACTION_CLICK) ||
+            clickNode(switch)
+
+        // Give the radio time to flip before leaving the screen.
+        Thread.sleep(350L)
+        pressBack()
+        return clicked
+    }
+
+    /** Waits for the settings screen to render, then finds the header switch. */
+    private fun findBluetoothSwitch(): AccessibilityNodeInfo? {
+        repeat(3) { attempt ->
+            Thread.sleep(if (attempt == 0) 500L else 250L)
+            val root = rootInActiveWindow ?: return@repeat
+            if (!root.packageName?.toString().orEmpty().contains("settings", ignoreCase = true)) {
+                return@repeat
+            }
+            findSwitchNearTop(root, intArrayOf(SWITCH_SCAN_BUDGET))?.let { return it }
+        }
+        return null
+    }
+
+    /**
+     * Pre-order walk (top of the screen first) bounded to the first screenful, so a
+     * paired-device switch further down can never be clicked instead of the header.
+     */
+    private fun findSwitchNearTop(node: AccessibilityNodeInfo, budget: IntArray): AccessibilityNodeInfo? {
+        if (budget[0] <= 0) return null
+        budget[0] -= 1
+
+        if (node.isVisibleToUser && isSwitch(node)) {
+            val bounds = Rect()
+            node.getBoundsInScreen(bounds)
+            if (bounds.width() > 0 && bounds.height() > 0) return node
+        }
+
+        for (index in 0 until node.childCount) {
+            val child = node.getChild(index) ?: continue
+            findSwitchNearTop(child, budget)?.let { return it }
+        }
+        return null
+    }
+
+    private fun isSwitch(node: AccessibilityNodeInfo): Boolean {
+        val className = node.className?.toString().orEmpty()
+        return className.contains("Switch", ignoreCase = true) ||
+            className.contains("ToggleButton", ignoreCase = true) ||
+            node.isCheckable
+    }
+
     /** Returns a compact JSON array of the visible nodes in the active window. */
     fun dumpScreen(): String {
         val nodes = JSONArray()
@@ -223,6 +301,9 @@ class MaddyAccessibilityService : AccessibilityService() {
 
         /** Hit point inside a wide tile that lands on the leading icon, not the label. */
         private const val LEFT_ICON_FRACTION = 0.22f
+
+        /** Nodes inspected when looking for the Bluetooth header switch. */
+        private const val SWITCH_SCAN_BUDGET = 250
 
         /** The connected service, or null while the user has it disabled. */
         @Volatile

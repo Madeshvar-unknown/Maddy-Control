@@ -129,7 +129,7 @@ class MainActivity : Activity() {
         content.addView(actionButton("Test Tap Center") { testTapCenter() })
         content.addView(actionButton("Toggle Flashlight") { toggleTorch() })
         content.addView(actionButton("Toggle Wi-Fi Tile") { toggleQuickTile("Wi-Fi") })
-        content.addView(actionButton("Toggle Bluetooth Tile") { toggleQuickTile("Bluetooth") })
+        content.addView(actionButton("Toggle Bluetooth (Settings)") { toggleQuickTile("Bluetooth") })
         content.addView(actionButton("Dump Screen JSON") { dumpScreen() })
 
         logView = TextView(this).apply {
