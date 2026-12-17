@@ -139,20 +139,22 @@ class MaddyAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Opens Quick Settings, toggles the tile labelled [label] ("Wi-Fi", "Bluetooth",
-     * "Mobile data", ...) and closes the panel again. Blocks for roughly two seconds.
+     * Toggles the radio behind [label] ("Wi-Fi", "Bluetooth", "Mobile data").
+     * Blocks for about two seconds; call it off the main thread.
      *
-     * ColorOS splits wide tiles: the leading icon toggles the radio while the label
-     * opens the matching settings screen, so a plain click on the label is wrong.
-     *
-     * Bluetooth is handled by [toggleBluetoothViaSettings] instead: ColorOS's pill
-     * still lands on the settings screen from the tap area we can reach.
+     * Wi-Fi and Bluetooth drive the system settings switches, because ColorOS's
+     * Quick Settings pills open settings from every reachable part of the label
+     * area. Mobile data keeps the Quick Settings tile tap.
      */
-    fun toggleQuickSettingTile(label: String): Boolean {
-        if (label.equals("Bluetooth", ignoreCase = true)) {
-            return toggleBluetoothViaSettings()
-        }
+    fun toggleQuickSettingTile(label: String): Boolean = when {
+        label.equals("Wi-Fi", ignoreCase = true) ||
+            label.equals("Wifi", ignoreCase = true) -> toggleWifiViaSettings()
+        label.equals("Bluetooth", ignoreCase = true) -> toggleBluetoothViaSettings()
+        else -> toggleQuickSettingsTile(label)
+    }
 
+    /** Quick Settings tile tap, kept for the tiles ColorOS still toggles this way. */
+    private fun toggleQuickSettingsTile(label: String): Boolean {
         if (!openQuickSettings()) return false
 
         var clicked = false
@@ -165,7 +167,7 @@ class MaddyAccessibilityService : AccessibilityService() {
 
         // Give the radio state a moment to settle before closing the panel.
         Thread.sleep(300L)
-        pressBack()
+        backOutIfElsewhere()
         return clicked
     }
 
@@ -195,66 +197,116 @@ class MaddyAccessibilityService : AccessibilityService() {
         return tap(center.centerX().toFloat(), center.centerY().toFloat())
     }
 
-    /**
-     * Opens Bluetooth settings, flips the header switch and returns to the previous
-     * screen. ColorOS's Quick Settings Bluetooth pill opens settings no matter where
-     * the tile is tapped, so the settings switch is the only reliable target.
-     *
-     * Blocks for about a second; call it off the main thread.
-     */
-    fun toggleBluetoothViaSettings(): Boolean {
-        val intent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        if (runCatching { startActivity(intent) }.isFailure) return false
-
-        val switch = findBluetoothSwitch()
-        if (switch == null) {
-            // Do not leave the user stranded on the settings screen.
-            pressBack()
-            return false
+    /** Opens the internet panel (or Wi-Fi settings) and flips the Wi-Fi switch. */
+    fun toggleWifiViaSettings(): Boolean {
+        val surfaces = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                add(Settings.Panel.ACTION_INTERNET_CONNECTIVITY)
+            }
+            add(Settings.ACTION_WIFI_SETTINGS)
         }
-
-        val clicked = switch.performAction(AccessibilityNodeInfo.ACTION_CLICK) ||
-            clickNode(switch)
-
-        // Give the radio time to flip before leaving the screen.
-        Thread.sleep(350L)
-        pressBack()
-        return clicked
+        return toggleRadioViaSettings("Wi-Fi", surfaces)
     }
 
-    /** Waits for the settings screen to render, then finds the header switch. */
-    private fun findBluetoothSwitch(): AccessibilityNodeInfo? {
+    /** Opens Bluetooth settings and flips its header switch. */
+    fun toggleBluetoothViaSettings(): Boolean =
+        toggleRadioViaSettings("Bluetooth", listOf(Settings.ACTION_BLUETOOTH_SETTINGS))
+
+    /**
+     * Tries each settings surface in order: launch, wait ~500 ms, click the switch
+     * nearest [label], wait 350 ms for the radio, then back out.
+     *
+     * Blocks for one to two seconds; call it off the main thread.
+     */
+    private fun toggleRadioViaSettings(label: String, actions: List<String>): Boolean {
+        var report = "$label: No switch node found"
+
+        for (action in actions) {
+            val intent = Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (runCatching { startActivity(intent) }.isFailure) {
+                report = "$label: could not open $action"
+                continue
+            }
+
+            val node = waitForSwitch(label)
+            if (node == null) {
+                report = "$label: No switch node found"
+                backOutIfElsewhere()
+                continue
+            }
+
+            val clicked = clickSwitch(node)
+            report = "$label: ${describe(node)} -> $clicked"
+            // Give the radio time to flip before leaving the screen.
+            Thread.sleep(350L)
+            backOutIfElsewhere()
+            lastToggleReport = report
+            return clicked
+        }
+
+        lastToggleReport = report
+        return false
+    }
+
+    /** Waits for the panel/screen to render, then searches it for the switch. */
+    private fun waitForSwitch(label: String): AccessibilityNodeInfo? {
         repeat(3) { attempt ->
             Thread.sleep(if (attempt == 0) 500L else 250L)
             val root = rootInActiveWindow ?: return@repeat
-            if (!root.packageName?.toString().orEmpty().contains("settings", ignoreCase = true)) {
-                return@repeat
-            }
-            findSwitchNearTop(root, intArrayOf(SWITCH_SCAN_BUDGET))?.let { return it }
+            // Ignore our own dashboard while the surface is still opening.
+            if (root.packageName?.toString() == packageName) return@repeat
+            findSwitch(label, root)?.let { return it }
         }
         return null
     }
 
     /**
-     * Pre-order walk (top of the screen first) bounded to the first screenful, so a
-     * paired-device switch further down can never be clicked instead of the header.
+     * Switch closest to the [label] text (the Wi-Fi row / Bluetooth header), or the
+     * first visible switch when no label node is exposed.
      */
-    private fun findSwitchNearTop(node: AccessibilityNodeInfo, budget: IntArray): AccessibilityNodeInfo? {
-        if (budget[0] <= 0) return null
-        budget[0] -= 1
+    private fun findSwitch(label: String, root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val anchors = ArrayList<AccessibilityNodeInfo>()
+        val switches = ArrayList<AccessibilityNodeInfo>()
+        collectCandidates(root, intArrayOf(NODE_SCAN_BUDGET), label, anchors, switches)
 
-        if (node.isVisibleToUser && isSwitch(node)) {
+        val anchor = anchors.firstOrNull() ?: return switches.firstOrNull()
+        val anchorBounds = Rect().also { anchor.getBoundsInScreen(it) }
+
+        return switches.minByOrNull { node ->
             val bounds = Rect()
             node.getBoundsInScreen(bounds)
-            if (bounds.width() > 0 && bounds.height() > 0) return node
+            val dx = (bounds.centerX() - anchorBounds.centerX()).toLong()
+            val dy = (bounds.centerY() - anchorBounds.centerY()).toLong()
+            dx * dx + dy * dy
+        }
+    }
+
+    private fun collectCandidates(
+        node: AccessibilityNodeInfo,
+        budget: IntArray,
+        label: String,
+        anchors: MutableList<AccessibilityNodeInfo>,
+        switches: MutableList<AccessibilityNodeInfo>,
+    ) {
+        if (budget[0] <= 0 || !node.isVisibleToUser) return
+        budget[0] -= 1
+
+        val bounds = Rect()
+        node.getBoundsInScreen(bounds)
+        if (bounds.width() > 0 && bounds.height() > 0) {
+            val text = node.text?.toString().orEmpty()
+            val description = node.contentDescription?.toString().orEmpty()
+            if (text.contains(label, ignoreCase = true) ||
+                description.contains(label, ignoreCase = true)
+            ) {
+                anchors.add(node)
+            }
+            if (isSwitch(node)) switches.add(node)
         }
 
         for (index in 0 until node.childCount) {
-            val child = node.getChild(index) ?: continue
-            findSwitchNearTop(child, budget)?.let { return it }
+            node.getChild(index)?.let { collectCandidates(it, budget, label, anchors, switches) }
         }
-        return null
     }
 
     private fun isSwitch(node: AccessibilityNodeInfo): Boolean {
@@ -262,6 +314,23 @@ class MaddyAccessibilityService : AccessibilityService() {
         return className.contains("Switch", ignoreCase = true) ||
             className.contains("ToggleButton", ignoreCase = true) ||
             node.isCheckable
+    }
+
+    private fun clickSwitch(node: AccessibilityNodeInfo): Boolean =
+        node.performAction(AccessibilityNodeInfo.ACTION_CLICK) || clickNode(node)
+
+    /** Short node description for the dashboard status line. */
+    private fun describe(node: AccessibilityNodeInfo): String {
+        val bounds = Rect()
+        node.getBoundsInScreen(bounds)
+        val className = node.className?.toString().orEmpty().substringAfterLast('.')
+        return "$className @${bounds.centerX()},${bounds.centerY()}"
+    }
+
+    /** Presses Back only while another window is in front, never on our dashboard. */
+    private fun backOutIfElsewhere() {
+        val activePackage = rootInActiveWindow?.packageName?.toString().orEmpty()
+        if (activePackage.isNotEmpty() && activePackage != packageName) pressBack()
     }
 
     /** Returns a compact JSON array of the visible nodes in the active window. */
@@ -302,8 +371,12 @@ class MaddyAccessibilityService : AccessibilityService() {
         /** Hit point inside a wide tile that lands on the leading icon, not the label. */
         private const val LEFT_ICON_FRACTION = 0.22f
 
-        /** Nodes inspected when looking for the Bluetooth header switch. */
-        private const val SWITCH_SCAN_BUDGET = 250
+        /** Nodes inspected when looking for a settings switch. */
+        private const val NODE_SCAN_BUDGET = 400
+
+        /** Result of the last settings toggle; shown on the dashboard status line. */
+        @Volatile
+        var lastToggleReport: String = "No toggle attempted yet."
 
         /** The connected service, or null while the user has it disabled. */
         @Volatile

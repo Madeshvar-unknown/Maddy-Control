@@ -36,6 +36,7 @@ class MainActivity : Activity() {
     private lateinit var statusText: TextView
     private lateinit var serverDot: TextView
     private lateinit var serverText: TextView
+    private lateinit var toggleText: TextView
     private lateinit var inputView: EditText
     private lateinit var replyView: TextView
     private lateinit var logView: TextView
@@ -121,6 +122,15 @@ class MainActivity : Activity() {
         server.label.text = "llama-server · …"
         content.addView(server.view)
 
+        toggleText = TextView(this).apply {
+            text = "Last toggle · ${MaddyAccessibilityService.lastToggleReport}"
+            setTextColor(getColor(R.color.text_secondary))
+            typeface = Typeface.MONOSPACE
+            textSize = 12f
+            setPadding(0, 0, 0, dp(8))
+        }
+        content.addView(toggleText)
+
         content.addView(buildInputRow())
         content.addView(buildReplyView())
 
@@ -128,7 +138,7 @@ class MainActivity : Activity() {
         content.addView(actionButton("Open Accessibility Settings") { openAccessibilitySettings() })
         content.addView(actionButton("Test Tap Center") { testTapCenter() })
         content.addView(actionButton("Toggle Flashlight") { toggleTorch() })
-        content.addView(actionButton("Toggle Wi-Fi Tile") { toggleQuickTile("Wi-Fi") })
+        content.addView(actionButton("Toggle Wi-Fi (Settings)") { toggleQuickTile("Wi-Fi") })
         content.addView(actionButton("Toggle Bluetooth (Settings)") { toggleQuickTile("Bluetooth") })
         content.addView(actionButton("Dump Screen JSON") { dumpScreen() })
 
@@ -323,7 +333,7 @@ class MainActivity : Activity() {
         val service = MaddyAccessibilityService.instance
         return when (reply.action) {
             "chat" -> ""
-            "toggle_wifi" -> toggleTile(listOf("Wi-Fi", "Wifi"), service)
+            "toggle_wifi" -> toggleTile(listOf("Wi-Fi"), service)
             "toggle_bluetooth" -> toggleTile(listOf("Bluetooth"), service)
             "toggle_data" -> toggleTile(listOf("Mobile data", "Mobile Data", "Data"), service)
             "toggle_torch" -> {
@@ -355,10 +365,14 @@ class MainActivity : Activity() {
 
     private fun toggleTile(labels: List<String>, service: MaddyAccessibilityService?): String {
         if (service == null) return SERVICE_DISABLED
-        for (label in labels) {
-            if (service.toggleQuickSettingTile(label)) return "\"$label\" tile -> true"
+        val result = labels.firstOrNull { service.toggleQuickSettingTile(it) }
+        val report = MaddyAccessibilityService.lastToggleReport
+        runOnUiThread { toggleText.text = "Last toggle · $report" }
+        return if (result != null) {
+            "\"$result\" -> true · $report"
+        } else {
+            "\"${labels.first()}\" -> false · $report"
         }
-        return "\"${labels.first()}\" tile -> false"
     }
 
     // -----------------------------------------------------------------------
@@ -392,10 +406,13 @@ class MainActivity : Activity() {
 
     private fun toggleQuickTile(label: String) {
         val service = MaddyAccessibilityService.instance ?: return log("Service is not enabled.")
-        log("Toggling '$label' tile…")
+        log("Toggling '$label' via settings…")
         Thread {
             val ok = service.toggleQuickSettingTile(label)
-            runOnUiThread { log("'$label' tile -> $ok") }
+            runOnUiThread {
+                toggleText.text = "Last toggle · ${MaddyAccessibilityService.lastToggleReport}"
+                log("'$label' -> $ok · ${MaddyAccessibilityService.lastToggleReport}")
+            }
         }.start()
     }
 
