@@ -85,14 +85,18 @@ class MaddyAccessibilityService : AccessibilityService() {
         this == null || contains(root.packageName?.toString())
 
     private fun clickNode(node: AccessibilityNodeInfo): Boolean {
+        val clickable = clickableAncestor(node) ?: return false
+        return clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+    }
+
+    /** The node itself or its nearest clickable ancestor (a tile label, then the tile). */
+    private fun clickableAncestor(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         var current: AccessibilityNodeInfo? = node
         while (current != null) {
-            if (current.isClickable && current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                return true
-            }
+            if (current.isClickable) return current
             current = current.parent
         }
-        return false
+        return null
     }
 
     /** Taps screen pixel ([x], [y]) with a 50 ms stroke. */
@@ -133,8 +137,11 @@ class MaddyAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Opens Quick Settings, clicks the tile labelled [label] ("Wi-Fi", "Bluetooth",
+     * Opens Quick Settings, toggles the tile labelled [label] ("Wi-Fi", "Bluetooth",
      * "Mobile data", ...) and closes the panel again. Blocks for roughly two seconds.
+     *
+     * ColorOS splits wide tiles: the leading icon toggles the radio while the label
+     * opens the matching settings screen, so a plain click on the label is wrong.
      */
     fun toggleQuickSettingTile(label: String): Boolean {
         if (!openQuickSettings()) return false
@@ -147,17 +154,36 @@ class MaddyAccessibilityService : AccessibilityService() {
             }
         }
 
+        // Give the radio state a moment to settle before closing the panel.
         Thread.sleep(300L)
         pressBack()
         return clicked
     }
 
-    /** Clicks a tile without matching the same words on MaddyControl's own dashboard. */
+    /** Clicks the toggle area of a tile without matching MaddyControl's own dashboard. */
     private fun clickQuickSettingsTile(label: String): Boolean {
         val roots = rootsFor(SYSTEM_UI_PACKAGES).ifEmpty {
             rootsFor(null).filterNot { it.packageName?.toString() == packageName }
         }
-        return clickByText(label, roots)
+        val node = findNode(label, roots) ?: return false
+        val tile = clickableAncestor(node) ?: node
+
+        val bounds = Rect()
+        tile.getBoundsInScreen(bounds)
+        if (bounds.width() > bounds.height() * WIDE_TILE_RATIO) {
+            // Wide ColorOS pill: tap the left icon so the label cannot open settings.
+            return tap(
+                bounds.left + bounds.width() * LEFT_ICON_FRACTION,
+                bounds.centerY().toFloat(),
+            )
+        }
+
+        if (tile.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+
+        val center = Rect()
+        node.getBoundsInScreen(center)
+        if (center.isEmpty) center.set(bounds)
+        return tap(center.centerX().toFloat(), center.centerY().toFloat())
     }
 
     /** Returns a compact JSON array of the visible nodes in the active window. */
@@ -191,6 +217,12 @@ class MaddyAccessibilityService : AccessibilityService() {
 
     companion object {
         private val SYSTEM_UI_PACKAGES = setOf("com.android.systemui")
+
+        /** A ColorOS tile wider than this is split into icon (toggle) + label (settings). */
+        private const val WIDE_TILE_RATIO = 1.4f
+
+        /** Hit point inside a wide tile that lands on the leading icon, not the label. */
+        private const val LEFT_ICON_FRACTION = 0.22f
 
         /** The connected service, or null while the user has it disabled. */
         @Volatile
