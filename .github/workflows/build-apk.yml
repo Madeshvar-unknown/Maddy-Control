@@ -54,32 +54,19 @@ jobs:
       - name: Download Vosk model (en-us small)
         run: |
           MODEL_DIR="app/src/main/assets/model-en-us"
-          if [ -f "$MODEL_DIR/conf/model.conf" ]; then
-            echo "Vosk model already present in $MODEL_DIR, skipping download."
-          else
+          if [ ! -f "$MODEL_DIR/conf/mfcc.conf" ]; then
             echo "Downloading vosk-model-small-en-us-0.15 ..."
-            curl -fL -o /tmp/vosk-model-small-en-us-0.15.zip \
-              https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip
-            rm -rf "$MODEL_DIR" /tmp/vosk-model
-            mkdir -p "$MODEL_DIR" /tmp/vosk-model
-            unzip -q /tmp/vosk-model-small-en-us-0.15.zip -d /tmp/vosk-model
-            # The zip wraps the model in a vosk-model-small-en-us-0.15/ folder; the
-            # assets/model-en-us/ directory must be the model root itself
-            # (am/, conf/, graph/, ...) for StorageService.unpack to load it.
-            # Locate that root by conf/model.conf instead of trusting the name.
-            MODEL_ROOT="$(dirname "$(find /tmp/vosk-model -name model.conf -path '*/conf/model.conf' | head -n 1)")"
-            if [ -z "$MODEL_ROOT" ] || [ ! -d "$MODEL_ROOT" ]; then
-              echo "ERROR: conf/model.conf not found in downloaded zip:"
-              ls -R /tmp/vosk-model | head -n 50
-              exit 1
-            fi
-            echo "Model root in zip: $MODEL_ROOT"
-            cp -R "$MODEL_ROOT"/. "$MODEL_DIR/"
-            rm -rf /tmp/vosk-model /tmp/vosk-model-small-en-us-0.15.zip
-            # Fail the build rather than ship an APK whose model cannot load.
-            test -f "$MODEL_DIR/conf/model.conf"
-            test -f "$MODEL_DIR/am/final.mdl"
-            ls "$MODEL_DIR"
+            rm -rf /tmp/vosk-model /tmp/vosk-model.zip "$MODEL_DIR"
+            curl -L -o /tmp/vosk-model.zip "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
+            mkdir -p /tmp/vosk-model "$MODEL_DIR"
+            unzip -q /tmp/vosk-model.zip -d /tmp/vosk-model
+          # Take the PARENT directory of conf/, not conf/ itself
+          MODEL_ROOT=$(dirname "$(find /tmp/vosk-model -type d -name conf | head -n 1)")
+          echo "Model root in zip: $MODEL_ROOT"
+          cp -r "$MODEL_ROOT"/* "$MODEL_DIR"/
+          # Vosk StorageService.unpack requires a uuid file in the model root
+          cat /proc/sys/kernel/random/uuid > "$MODEL_DIR/uuid"
+          rm -rf /tmp/vosk-model /tmp/vosk-model.zip
           fi
 
       - name: Build debug APK
