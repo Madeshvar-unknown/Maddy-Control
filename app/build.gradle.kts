@@ -34,3 +34,9 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 }
+
+dependencies {
+    // Offline "Hey Maddy" wake word (arm64-v8a native recognizer). The model itself is
+    // fetched at build time by CI into app/src/main/assets/model-en-us/ (see .gitignore).
+    implementation("com.alphacephei:vosk-android:0.3.47")
+}

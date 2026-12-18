@@ -8,6 +8,7 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -16,6 +17,7 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.util.Log
 import android.view.Gravity
 import android.view.View
@@ -39,6 +41,9 @@ import kotlin.math.roundToInt
 /**
  * Phase 3 assistant: scrollable chat history, mic input, spoken replies and
  * any-app launching, all on top of the unchanged Phase 1/2 device proofs.
+ * Phase 4 adds the "Hey Maddy" wake-word loop: [WakeWordService] sleeps until
+ * the wake phrase, this activity auto-listens for one command, then resumes
+ * the service so it sleeps again.
  */
 class MainActivity : Activity() {
 
@@ -57,9 +62,30 @@ class MainActivity : Activity() {
     private lateinit var debugPanel: LinearLayout
     private lateinit var debugHeader: TextView
     private lateinit var voiceChip: TextView
+    private lateinit var wakeChip: TextView
 
     private lateinit var prefs: SharedPreferences
     private var voiceReplyOn = true
+    private var wakeWordOn = false
+
+    /** A wake-word permission request is in flight; start the service if granted. */
+    private var pendingWakeWordStart = false
+
+    /** EXTRA_AUTO_LISTEN arrived while paused; consume it in onResume. */
+    private var pendingAutoListen = false
+    private var resumed = false
+
+    /**
+     * A wake-initiated command cycle is in progress (auto-listen → execution →
+     * spoken reply). Wake-word sleep resumes only when this cycle finishes, so
+     * manual Talk sessions never trigger a spurious resume.
+     */
+    private var wakeSessionActive = false
+
+    /** Reply speech for [wakeSessionActive] is playing; sleep resumes on its completion. */
+    private var awaitingReplySpeech = false
+    private var expectedReplyUtteranceId: String? = null
+    private var utteranceCounter = 0
 
     private var tts: TextToSpeech? = null
     private var ttsReady = false
@@ -102,25 +128,59 @@ class MainActivity : Activity() {
         actions = DeviceActions(this)
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
         voiceReplyOn = prefs.getBoolean(KEY_VOICE_REPLY, true)
+        wakeWordOn = prefs.getBoolean(KEY_WAKE_WORD, false)
         setContentView(buildDashboard())
         initTts()
         addBubble(LABEL_MADDY, "Ready. Tap the mic or type a command.")
+
+        // Wake launch arrives here when no live instance exists to take onNewIntent.
+        val launchingFromWake =
+            intent?.getBooleanExtra(WakeWordService.EXTRA_AUTO_LISTEN, false) == true
+        handleAutoListenIntent(intent)
+
+        // Restore a persisted Wake Word ON across launches. A wake launch is
+        // excluded: the service is already running (paused) and re-starting it
+        // here would resume its microphone underneath the coming dictation.
+        if (wakeWordOn && !launchingFromWake) {
+            if (hasPermission(Manifest.permission.RECORD_AUDIO)) {
+                startWakeWordService()
+            } else {
+                setWakeWordEnabled(false)
+                log("Wake word was on, but microphone access is missing. Tap Wake Word to re-enable.")
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleAutoListenIntent(intent)
     }
 
     override fun onResume() {
         super.onResume()
+        resumed = true
         refreshStatus()
         main.removeCallbacks(statusTick)
         main.post(statusTick)
         startHealthPolling()
+        if (pendingAutoListen) {
+            pendingAutoListen = false
+            autoListenFromWake()
+        }
     }
 
     override fun onPause() {
-        super.onPause()
+        resumed = false
+        val dictationAborted = listening
         main.removeCallbacks(statusTick)
         healthTick?.cancel(false)
         healthTick = null
         stopListening()
+        // Dictation was cut short by leaving the app: return to wake sleep
+        // instead of leaving the service paused with no cycle to finish it.
+        if (dictationAborted) finishWakeSession()
+        super.onPause()
     }
 
     override fun onDestroy() {
@@ -219,7 +279,28 @@ class MainActivity : Activity() {
             setOnClickListener { toggleVoiceReply() }
         }
         styleVoiceChip()
-        row.addView(voiceChip)
+
+        wakeChip = TextView(this).apply {
+            textSize = 11f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            setOnClickListener { toggleWakeWord() }
+        }
+        styleWakeChip()
+
+        // The two toggle chips stack at the header's right edge so the title
+        // keeps its full width on a narrow phone.
+        val chips = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.END
+        }
+        val chipParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { bottomMargin = dp(4) }
+        chips.addView(wakeChip, chipParams)
+        chips.addView(voiceChip)
+        row.addView(chips)
         return row
     }
 
@@ -439,6 +520,15 @@ class MainActivity : Activity() {
             log("Text-to-speech is unavailable; replies stay on screen.")
             return
         }
+        engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+            override fun onStart(utteranceId: String?) = Unit
+
+            override fun onDone(utteranceId: String?) = onUtteranceFinished(utteranceId)
+
+            // Deprecated single-arg form; the (id, code) default delegates here.
+            @Suppress("DEPRECATION")
+            override fun onError(utteranceId: String?) = onUtteranceFinished(utteranceId)
+        })
         val result = runCatching { engine.setLanguage(Locale.getDefault()) }
             .getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
         if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
@@ -447,15 +537,44 @@ class MainActivity : Activity() {
         if (!voiceReplyOn) runCatching { engine.stop() }
     }
 
-    /** Speaks [reply] when Voice Reply is ON; silently ignored otherwise. */
-    private fun speak(reply: String) {
-        if (!voiceReplyOn || !ttsReady) return
+    /**
+     * Speaks [reply] when Voice Reply is ON; returns true only when speech was
+     * actually queued, so the wake loop knows whether to wait for onDone.
+     * Each utterance gets a fresh ID: QUEUE_FLUSH interruptions of earlier
+     * bubbles report under their own IDs and must not end the wake cycle.
+     */
+    private fun speak(reply: String): Boolean {
+        if (!voiceReplyOn || !ttsReady) return false
         val text = reply.trim()
-        if (text.isEmpty()) return
-        val engine = tts ?: return
-        runCatching {
-            engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, UTTERANCE_ID)
-        }.onFailure { Log.w(TAG, "TTS failed: ${it.message}") }
+        if (text.isEmpty()) return false
+        val engine = tts ?: return false
+        val utteranceId = "$UTTERANCE_ID-${++utteranceCounter}"
+        val result = try {
+            engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        } catch (e: Exception) {
+            Log.w(TAG, "TTS failed: ${e.message}")
+            TextToSpeech.ERROR
+        }
+        if (result == TextToSpeech.SUCCESS) {
+            expectedReplyUtteranceId = utteranceId
+            return true
+        }
+        Log.w(TAG, "TTS speak failed with code $result")
+        return false
+    }
+
+    /**
+     * TTS finished (done or error) for some utterance. Only the reply that a
+     * wake cycle is explicitly awaiting ends the cycle: stale IDs from flushed
+     * bubbles and unrelated announcements ("Voice reply on.") are ignored.
+     */
+    private fun onUtteranceFinished(utteranceId: String?) {
+        main.post {
+            if (!awaitingReplySpeech) return@post
+            val expected = expectedReplyUtteranceId
+            if (expected != null && utteranceId != null && utteranceId != expected) return@post
+            finishWakeSession()
+        }
     }
 
     private fun stopSpeaking() {
@@ -473,11 +592,15 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun styleVoiceChip() {
-        val color = getColor(if (voiceReplyOn) R.color.accent else R.color.text_secondary)
-        voiceChip.text = if (voiceReplyOn) "Voice Reply: ON" else "Voice Reply: OFF"
-        voiceChip.setTextColor(color)
-        voiceChip.background = GradientDrawable().apply {
+    private fun styleVoiceChip() = styleChip(voiceChip, voiceReplyOn, "Voice Reply")
+
+    private fun styleWakeChip() = styleChip(wakeChip, wakeWordOn, "Wake Word")
+
+    private fun styleChip(chip: TextView, on: Boolean, label: String) {
+        val color = getColor(if (on) R.color.accent else R.color.text_secondary)
+        chip.text = "$label: ${if (on) "ON" else "OFF"}"
+        chip.setTextColor(color)
+        chip.background = GradientDrawable().apply {
             setColor(getColor(R.color.surface))
             cornerRadius = dp(20).toFloat()
             setStroke(dp(1), color)
@@ -485,14 +608,131 @@ class MainActivity : Activity() {
     }
 
     // -----------------------------------------------------------------------
+    // Phase 4: "Hey Maddy" wake-word toggle (service lifecycle + return to sleep).
+    // -----------------------------------------------------------------------
+
+    private fun toggleWakeWord() {
+        if (wakeWordOn) {
+            setWakeWordEnabled(false)
+            stopWakeWordService()
+            log("Wake word OFF.")
+            return
+        }
+
+        val missing = mutableListOf<String>()
+        if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
+            missing += Manifest.permission.RECORD_AUDIO
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !hasPermission(Manifest.permission.POST_NOTIFICATIONS)
+        ) {
+            missing += Manifest.permission.POST_NOTIFICATIONS
+        }
+
+        if (missing.isEmpty()) {
+            setWakeWordEnabled(true)
+            startWakeWordService()
+        } else {
+            // Chip stays OFF until the grants land in onRequestPermissionsResult.
+            pendingWakeWordStart = true
+            requestPermissions(missing.toTypedArray(), REQUEST_WAKE_WORD)
+            log("Allow microphone access (and notifications) to use the wake word.")
+        }
+    }
+
+    private fun setWakeWordEnabled(on: Boolean) {
+        wakeWordOn = on
+        prefs.edit().putBoolean(KEY_WAKE_WORD, on).apply()
+        if (::wakeChip.isInitialized) styleWakeChip()
+    }
+
+    private fun startWakeWordService() {
+        val intent = Intent(this, WakeWordService::class.java)
+            .setAction(WakeWordService.ACTION_START_WAKE_WORD)
+        val started = runCatching { startForegroundService(intent) }
+        if (started.isSuccess) {
+            log("Wake word ON — say \"Hey Maddy\".")
+        } else {
+            Log.w(TAG, "WakeWordService failed to start: ${started.exceptionOrNull()?.message}")
+            setWakeWordEnabled(false)
+            log("Wake word could not start.")
+        }
+    }
+
+    /** Stops the service outright; its onDestroy releases the mic and wake lock. */
+    private fun stopWakeWordService() {
+        pendingWakeWordStart = false
+        wakeSessionActive = false
+        awaitingReplySpeech = false
+        expectedReplyUtteranceId = null
+        runCatching { stopService(Intent(this, WakeWordService::class.java)) }
+            .onFailure { Log.w(TAG, "Stop WakeWordService failed: ${it.message}") }
+    }
+
+    /**
+     * EXTRA_AUTO_LISTEN (from onCreate/onNewIntent): capture one command. When
+     * the activity is paused the capture is deferred to onResume so the
+     * recognizer never starts in the background.
+     */
+    private fun handleAutoListenIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(WakeWordService.EXTRA_AUTO_LISTEN, false) != true) return
+        intent.removeExtra(WakeWordService.EXTRA_AUTO_LISTEN)
+        if (resumed) {
+            autoListenFromWake()
+        } else {
+            pendingAutoListen = true
+        }
+    }
+
+    private fun autoListenFromWake() {
+        wakeSessionActive = true
+        // A stale TTS completion for the previous cycle must not end this one.
+        awaitingReplySpeech = false
+        expectedReplyUtteranceId = null
+        stopSpeaking()
+        if (listening) stopListening()
+        if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_AUDIO)
+            log("Microphone access needed for the wake command.")
+            return
+        }
+        startListening()
+    }
+
+    /** Ends a wake cycle and returns the service to sleep, if Wake Word is ON. */
+    private fun finishWakeSession() {
+        if (!wakeSessionActive) return
+        wakeSessionActive = false
+        awaitingReplySpeech = false
+        expectedReplyUtteranceId = null
+        resumeWakeWordIfEnabled()
+    }
+
+    private fun resumeWakeWordIfEnabled() {
+        if (!wakeWordOn) return
+        // Package-scoped broadcast: only the live service's receiver hears it,
+        // so a stopped service is never resurrected by a late resume.
+        val intent = Intent(WakeWordService.ACTION_RESUME_WAKE_WORD).setPackage(packageName)
+        runCatching { applicationContext.sendBroadcast(intent) }
+            .onFailure { Log.w(TAG, "Resume wake word failed: ${it.message}") }
+        Log.d(TAG, "Wake-word resume sent; returning to sleep.")
+    }
+
+    // -----------------------------------------------------------------------
     // Phase 3: SpeechRecognizer mic input.
     // -----------------------------------------------------------------------
 
     private fun onMicTapped() {
+        // Manual takeover: a stale reply completion must not end the cycle;
+        // the manual dictation's own outcome finishes it instead. Tapping
+        // Talk to cancel an in-progress dictation ends the wake cycle here.
+        awaitingReplySpeech = false
+        expectedReplyUtteranceId = null
         // Maddy must never hear its own reply.
         stopSpeaking()
         if (listening) {
             stopListening()
+            finishWakeSession()
             return
         }
         if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
@@ -507,11 +747,13 @@ class MainActivity : Activity() {
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             log("Speech recognition is not available on this device.")
             addBubble(LABEL_MADDY, "Voice input is not available here — you can still type.")
+            finishWakeSession()
             return
         }
         val engine = recognizer ?: createRecognizer()
         if (engine == null) {
             log("Speech recognizer could not start.")
+            finishWakeSession()
             return
         }
 
@@ -530,6 +772,7 @@ class MainActivity : Activity() {
             releaseRecognizer()
             setListening(false)
             log("Voice input failed to start.")
+            finishWakeSession()
             return
         }
         setListening(true)
@@ -574,6 +817,7 @@ class MainActivity : Activity() {
             releaseRecognizer()
             setListening(false)
             log("Voice input timed out.")
+            finishWakeSession()
         }
     }
 
@@ -594,6 +838,7 @@ class MainActivity : Activity() {
             val reason = speechError(error)
             log("Voice input: $reason")
             addBubble(LABEL_MADDY, "I didn't catch that ($reason). Try again or type it.")
+            finishWakeSession()
         }
 
         override fun onPartialResults(partialResults: Bundle?) {
@@ -609,6 +854,7 @@ class MainActivity : Activity() {
             val text = firstResult(results)
             if (text.isEmpty()) {
                 log("Voice input returned nothing.")
+                finishWakeSession()
                 return
             }
             inputView.setText(text)
@@ -657,6 +903,41 @@ class MainActivity : Activity() {
                 } else {
                     log("Microphone permission denied.")
                     addBubble(LABEL_MADDY, "I need microphone access for voice input. The keyboard still works.")
+                    // A wake cycle that cannot listen must still return to sleep.
+                    finishWakeSession()
+                }
+            }
+            REQUEST_WAKE_WORD -> {
+                val wantStart = pendingWakeWordStart
+                pendingWakeWordStart = false
+                if (!wantStart) return
+
+                val byPermission = mutableMapOf<String, Boolean>()
+                for (index in permissions.indices) {
+                    if (index < grantResults.size) {
+                        byPermission[permissions[index]] =
+                            grantResults[index] == PackageManager.PERMISSION_GRANTED
+                    }
+                }
+                // Only permissions actually asked about can be missing here;
+                // anything not asked was already granted before the request.
+                val micGranted = byPermission[Manifest.permission.RECORD_AUDIO]
+                    ?: hasPermission(Manifest.permission.RECORD_AUDIO)
+                val notificationsGranted =
+                    Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                        (byPermission[Manifest.permission.POST_NOTIFICATIONS]
+                            ?: hasPermission(Manifest.permission.POST_NOTIFICATIONS))
+
+                if (micGranted) {
+                    if (!notificationsGranted) {
+                        log("Notifications denied; the wake-word status notification may be hidden.")
+                    }
+                    setWakeWordEnabled(true)
+                    startWakeWordService()
+                } else {
+                    setWakeWordEnabled(false)
+                    log("Microphone permission denied; wake word stays OFF.")
+                    addBubble(LABEL_MADDY, "I need microphone access to hear \"Hey Maddy\".")
                 }
             }
             REQUEST_CONTACTS -> {
@@ -701,11 +982,22 @@ class MainActivity : Activity() {
                 if (bubbles.isEmpty()) {
                     bubbles.add(reply.reply.ifBlank { "Done." })
                 }
+                var spoke = false
                 bubbles.forEach {
                     addBubble(LABEL_MADDY, it)
-                    speak(it)
+                    if (speak(it)) spoke = true
                 }
                 if (outcome.log.isNotEmpty()) log(outcome.log)
+
+                // Return to wake-word sleep: after the spoken reply finishes
+                // when Voice Reply queued speech, otherwise right now.
+                if (wakeSessionActive) {
+                    if (voiceReplyOn && spoke) {
+                        awaitingReplySpeech = true
+                    } else {
+                        finishWakeSession()
+                    }
+                }
             }
         }
     }
@@ -967,10 +1259,12 @@ class MainActivity : Activity() {
 
         const val PREFS = "maddy_prefs"
         const val KEY_VOICE_REPLY = "voice_reply"
+        const val KEY_WAKE_WORD = "wake_word"
         const val UTTERANCE_ID = "maddy-reply"
 
         const val REQUEST_AUDIO = 101
         const val REQUEST_CONTACTS = 102
+        const val REQUEST_WAKE_WORD = 103
 
         const val LABEL_YOU = "You"
         const val LABEL_MADDY = "Maddy"

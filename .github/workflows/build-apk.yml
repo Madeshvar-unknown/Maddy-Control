@@ -51,6 +51,26 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x gradlew
 
+      - name: Download Vosk model (en-us small)
+        run: |
+          MODEL_DIR="app/src/main/assets/model-en-us"
+          if [ -f "$MODEL_DIR/conf/model.conf" ]; then
+            echo "Vosk model already present in $MODEL_DIR, skipping download."
+          else
+            echo "Downloading vosk-model-small-en-us-0.15 ..."
+            curl -fL -o /tmp/vosk-model-small-en-us-0.15.zip \
+              https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip
+            rm -rf "$MODEL_DIR" /tmp/vosk-model
+            mkdir -p "$MODEL_DIR" /tmp/vosk-model
+            unzip -q /tmp/vosk-model-small-en-us-0.15.zip -d /tmp/vosk-model
+            # The zip wraps the model in a vosk-model-small-en-us-0.15/ folder; the
+            # assets/model-en-us/ directory must be the model root itself
+            # (am/, conf/, graph/, ...) for StorageService.unpack to load it.
+            cp -R /tmp/vosk-model/vosk-model-small-en-us-0.15/. "$MODEL_DIR/"
+            rm -rf /tmp/vosk-model /tmp/vosk-model-small-en-us-0.15.zip
+            ls "$MODEL_DIR"
+          fi
+
       - name: Build debug APK
         run: ./gradlew assembleDebug --no-daemon --stacktrace
 

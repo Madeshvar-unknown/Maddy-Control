@@ -4,6 +4,9 @@ build/
 app/build/
 local.properties
 
+# Vosk wake-word model (downloaded by CI into the APK assets; ~40 MB, not versioned)
+app/src/main/assets/model-en-us/
+
 # Rust
 rust/target/
 # cargo-ndk output; CI (and `cargo ndk`) regenerate these from rust/
