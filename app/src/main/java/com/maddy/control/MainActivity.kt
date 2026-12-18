@@ -1,9 +1,13 @@
 package com.maddy.control
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Typeface
@@ -53,6 +57,7 @@ class MainActivity : Activity() {
     private lateinit var serverDot: TextView
     private lateinit var serverText: TextView
     private lateinit var toggleText: TextView
+    private lateinit var wakeStatusText: TextView
     private lateinit var inputView: EditText
     private lateinit var micButton: Button
     private lateinit var chatScroll: ScrollView
@@ -86,6 +91,14 @@ class MainActivity : Activity() {
     private var awaitingReplySpeech = false
     private var expectedReplyUtteranceId: String? = null
     private var utteranceCounter = 0
+
+    /** Live wake-word status lines from WakeWordService ("Wake: listening", …). */
+    private val wakeStatusReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val status = intent?.getStringExtra(WakeWordService.EXTRA_WAKE_STATUS) ?: return
+            showWakeStatus(status, persist = false)
+        }
+    }
 
     private var tts: TextToSpeech? = null
     private var ttsReady = false
@@ -131,6 +144,8 @@ class MainActivity : Activity() {
         wakeWordOn = prefs.getBoolean(KEY_WAKE_WORD, false)
         setContentView(buildDashboard())
         initTts()
+        registerWakeStatusReceiver()
+        refreshWakeStatusFromPrefs()
         addBubble(LABEL_MADDY, "Ready. Tap the mic or type a command.")
 
         // Wake launch arrives here when no live instance exists to take onNewIntent.
@@ -146,6 +161,7 @@ class MainActivity : Activity() {
                 startWakeWordService()
             } else {
                 setWakeWordEnabled(false)
+                showWakeStatus("Wake: failed — RECORD_AUDIO not granted")
                 log("Wake word was on, but microphone access is missing. Tap Wake Word to re-enable.")
             }
         }
@@ -161,6 +177,7 @@ class MainActivity : Activity() {
         super.onResume()
         resumed = true
         refreshStatus()
+        refreshWakeStatusFromPrefs()
         main.removeCallbacks(statusTick)
         main.post(statusTick)
         startHealthPolling()
@@ -184,6 +201,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        runCatching { unregisterReceiver(wakeStatusReceiver) }
         main.removeCallbacks(statusTick)
         main.removeCallbacks(listenTimeout)
         stopListening()
@@ -216,6 +234,15 @@ class MainActivity : Activity() {
         serverText = server.label
         server.label.text = "llama-server · …"
         root.addView(server.view)
+
+        wakeStatusText = TextView(this).apply {
+            text = "Wake: off"
+            setTextColor(getColor(R.color.text_secondary))
+            typeface = Typeface.MONOSPACE
+            textSize = 11f
+            setPadding(0, dp(2), 0, dp(6))
+        }
+        root.addView(wakeStatusText)
 
         toggleText = TextView(this).apply {
             text = "Last toggle · ${MaddyAccessibilityService.lastToggleReport}"
@@ -611,10 +638,39 @@ class MainActivity : Activity() {
     // Phase 4: "Hey Maddy" wake-word toggle (service lifecycle + return to sleep).
     // -----------------------------------------------------------------------
 
+    /** Shows one wake-word status line; optionally mirrors it into prefs for relaunch. */
+    private fun showWakeStatus(status: String, persist: Boolean = true) {
+        if (::wakeStatusText.isInitialized) wakeStatusText.text = status
+        if (persist && ::prefs.isInitialized) {
+            prefs.edit().putString(WakeWordService.KEY_WAKE_STATUS, status).apply()
+        }
+    }
+
+    /** Re-reads the service's last published status (it outlives this activity). */
+    private fun refreshWakeStatusFromPrefs() {
+        val saved = prefs.getString(WakeWordService.KEY_WAKE_STATUS, null)
+        if (!saved.isNullOrBlank() && ::wakeStatusText.isInitialized) {
+            wakeStatusText.text = saved
+        }
+    }
+
+    // Flagged overload is API 33+; the legacy branch is API 26–32 (see service).
+    @SuppressLint("UnspecifiedRegisterReceiverFlag")
+    private fun registerWakeStatusReceiver() {
+        val filter = IntentFilter(WakeWordService.ACTION_WAKE_STATUS)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(wakeStatusReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(wakeStatusReceiver, filter)
+        }
+    }
+
     private fun toggleWakeWord() {
         if (wakeWordOn) {
             setWakeWordEnabled(false)
             stopWakeWordService()
+            showWakeStatus("Wake: off")
             log("Wake word OFF.")
             return
         }
@@ -651,9 +707,12 @@ class MainActivity : Activity() {
             .setAction(WakeWordService.ACTION_START_WAKE_WORD)
         val started = runCatching { startForegroundService(intent) }
         if (started.isSuccess) {
+            showWakeStatus("Wake: model loading")
             log("Wake word ON — say \"Hey Maddy\".")
         } else {
-            Log.w(TAG, "WakeWordService failed to start: ${started.exceptionOrNull()?.message}")
+            val error = started.exceptionOrNull()
+            Log.w(TAG, "WakeWordService failed to start: ${error?.message}")
+            showWakeStatus("Wake: failed — ${error?.message ?: error?.toString() ?: "service start failed"}")
             setWakeWordEnabled(false)
             log("Wake word could not start.")
         }

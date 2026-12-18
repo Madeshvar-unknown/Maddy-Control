@@ -62,6 +62,9 @@ class WakeWordService : Service() {
     private val cleanedUp = AtomicBoolean(false)
     private val initExecutor = Executors.newSingleThreadExecutor()
 
+    /** Last status sent to the UI; identical consecutive statuses are not re-sent. */
+    @Volatile private var lastPublishedStatus: String? = null
+
     private var wakeLock: PowerManager.WakeLock? = null
 
     private val resumeReceiver = object : BroadcastReceiver() {
@@ -202,6 +205,7 @@ class WakeWordService : Service() {
     private fun startForegroundCompat(notification: Notification): Boolean {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             Log.w(TAG, "RECORD_AUDIO not granted; wake-word service cannot start.")
+            publishStatus("Wake: failed — RECORD_AUDIO not granted")
             return false
         }
         return try {
@@ -217,6 +221,7 @@ class WakeWordService : Service() {
             true
         } catch (e: Exception) {
             Log.w(TAG, "startForeground failed: ${e.message}")
+            publishStatus("Wake: failed — ${e.message ?: e.toString()}")
             false
         }
     }
@@ -232,7 +237,8 @@ class WakeWordService : Service() {
         }
     }
 
-    private fun stopWakeWord() {
+    private fun stopWakeWord(publishOff: Boolean = true) {
+        if (publishOff) publishStatus("Wake: off")
         stopped = true
         synchronized(stateLock) {
             wantListening = false
@@ -241,6 +247,29 @@ class WakeWordService : Service() {
         runCatching { audioRecord?.stop() }
         removeForeground()
         stopSelf()
+    }
+
+    /**
+     * Publishes one human-readable status line ("Wake: listening", the exact
+     * failure message, what Vosk heard, …) to SharedPreferences — read by
+     * MainActivity on create/resume — and as a package-scoped broadcast for
+     * the live UI. Identical consecutive statuses are sent only once.
+     */
+    private fun publishStatus(status: String) {
+        if (status == lastPublishedStatus) return
+        lastPublishedStatus = status
+        Log.d(TAG, status)
+        runCatching {
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .putString(KEY_WAKE_STATUS, status)
+                .apply()
+            val intent = Intent(ACTION_WAKE_STATUS).apply {
+                setPackage(packageName)
+                putExtra(EXTRA_WAKE_STATUS, status)
+            }
+            sendBroadcast(intent)
+        }.onFailure { Log.w(TAG, "publishStatus failed: ${it.message}") }
     }
 
     // -----------------------------------------------------------------------
@@ -258,6 +287,7 @@ class WakeWordService : Service() {
             if (modelLoadingStarted || recognizer != null) return
             modelLoadingStarted = true
         }
+        publishStatus("Wake: model loading")
         Log.d(TAG, "Unpacking wake-word model from assets/$ASSET_MODEL_PATH ...")
         try {
             StorageService.unpack(
@@ -270,13 +300,13 @@ class WakeWordService : Service() {
                 object : StorageService.Callback<IOException> {
                     override fun onComplete(error: IOException) {
                         Log.e(TAG, "Wake-word model unpack failed: ${error.message}")
-                        failAndStop("model unpack failed")
+                        failAndStop("model unpack failed", error)
                     }
                 },
             )
         } catch (e: Exception) {
             Log.e(TAG, "Wake-word model unpack failed: ${e.message}")
-            failAndStop("model unpack failed")
+            failAndStop("model unpack failed", e)
         }
     }
 
@@ -291,7 +321,7 @@ class WakeWordService : Service() {
             } catch (e: Exception) {
                 Log.e(TAG, "Wake-word recognizer failed to start: ${e.message}")
                 runCatching { loaded.close() }
-                failAndStop("recognizer start failed")
+                failAndStop("recognizer start failed", e)
                 return@execute
             }
 
@@ -307,14 +337,22 @@ class WakeWordService : Service() {
                 shouldListen = wantListening
             }
             Log.d(TAG, "Wake-word recognizer ready; grammar=$GRAMMAR")
+            publishStatus("Wake: model loaded")
             if (shouldListen) startAudioLoopThread()
         }
     }
 
-    /** Terminal failure (no model / no permission): leave no microphone FGS running. */
-    private fun failAndStop(reason: String) {
-        Log.e(TAG, "Wake-word service stopping: $reason")
-        stopWakeWord()
+    /**
+     * Terminal failure (no model / no permission): publish the exact failure
+     * message for the UI, then leave no microphone FGS running.
+     */
+    private fun failAndStop(reason: String, cause: Throwable? = null) {
+        val detail = cause?.message?.takeIf { it.isNotBlank() }
+            ?: cause?.toString()
+            ?: reason
+        publishStatus("Wake: failed — $detail")
+        Log.e(TAG, "Wake-word service stopping: $reason: $detail")
+        stopWakeWord(publishOff = false)
     }
 
     // -----------------------------------------------------------------------
@@ -361,9 +399,11 @@ class WakeWordService : Service() {
     private fun createAudioRecord(): AudioRecord? {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             Log.w(TAG, "RECORD_AUDIO not granted; cannot open microphone for wake word.")
-            failAndStop("microphone permission missing")
+            failAndStop("RECORD_AUDIO not granted")
             return null
         }
+        // Vosk small models are trained on 16 kHz mono 16-bit PCM; anything else
+        // silently degrades recognition, so the format is pinned explicitly.
         val minBuffer = AudioRecord.getMinBufferSize(
             SAMPLE_RATE_HZ,
             AudioFormat.CHANNEL_IN_MONO,
@@ -378,10 +418,13 @@ class WakeWordService : Service() {
             bufferSize,
         )
         if (record.state != AudioRecord.STATE_INITIALIZED) {
-            Log.e(TAG, "AudioRecord failed to initialise.")
+            Log.e(TAG, "AudioRecord failed to initialise (state=${record.state}).")
             runCatching { record.release() }
-            failAndStop("AudioRecord init failed")
+            failAndStop("AudioRecord not initialized (state=${record.state})")
             return null
+        }
+        if (record.sampleRate != SAMPLE_RATE_HZ) {
+            publishStatus("Wake: AudioRecord sample rate ${record.sampleRate}Hz (expected ${SAMPLE_RATE_HZ}Hz)")
         }
         audioRecord = record
         return record
@@ -417,23 +460,34 @@ class WakeWordService : Service() {
                 var recording = false
                 var sessionFailed = false
                 try {
+                    // Re-checked every session: a reused AudioRecord may have
+                    // left STATE_INITIALIZED since it was created.
+                    if (record.state != AudioRecord.STATE_INITIALIZED) {
+                        publishStatus("Wake: AudioRecord not initialized (state=${record.state})")
+                        failAndStop("AudioRecord not initialized (state=${record.state})")
+                        break
+                    }
                     record.startRecording()
                     recording = record.recordingState == AudioRecord.RECORDSTATE_RECORDING
                     if (!recording) {
                         Log.w(TAG, "AudioRecord did not start recording.")
+                        publishStatus("Wake: AudioRecord did not start recording")
                         synchronized(stateLock) { wantListening = false }
                     } else {
+                        publishStatus("Wake: listening")
                         acquireWakeLock()
                         while (!stopped && wantListening) {
                             val read = try {
                                 record.read(buffer, 0, buffer.size)
                             } catch (e: Exception) {
                                 Log.w(TAG, "AudioRecord.read failed: ${e.message}")
+                                publishStatus("Wake: audio read failed — ${e.message ?: e.toString()}")
                                 sessionFailed = true
                                 break
                             }
                             if (read <= 0) {
                                 if (read < 0) {
+                                    publishStatus("Wake: audio read error ($read)")
                                     sessionFailed = true
                                     break
                                 }
@@ -443,8 +497,13 @@ class WakeWordService : Service() {
                             val endOfSpeech = rec.acceptWaveForm(buffer, read)
 
                             // Partial results make the wake word respond without
-                            // waiting for an end-of-speech endpoint.
+                            // waiting for an end-of-speech endpoint. Both partial
+                            // and final text are surfaced so a miss (e.g. the
+                            // model hearing "[unk]" for "Hey Maddy") is visible.
                             val partial = extractText(rec.partialResult, "partial")
+                            if (partial.isNotEmpty()) {
+                                publishStatus("Wake: heard '$partial' (partial)")
+                            }
                             if (isWakePhrase(partial)) {
                                 onWakePhrase(record, partial)
                                 break
@@ -452,6 +511,9 @@ class WakeWordService : Service() {
 
                             if (endOfSpeech) {
                                 val finalText = extractText(rec.getResult(), "text")
+                                if (finalText.isNotEmpty()) {
+                                    publishStatus("Wake: heard '$finalText'")
+                                }
                                 runCatching { rec.reset() }
                                 if (isWakePhrase(finalText)) {
                                     onWakePhrase(record, finalText)
@@ -465,10 +527,11 @@ class WakeWordService : Service() {
                     }
                 } catch (e: SecurityException) {
                     Log.w(TAG, "Microphone access denied while recording: ${e.message}")
-                    failAndStop("microphone permission missing")
+                    failAndStop("microphone permission missing", e)
                     break
                 } catch (e: IllegalStateException) {
                     Log.w(TAG, "AudioRecord state error: ${e.message}")
+                    publishStatus("Wake: audio error — ${e.message ?: e.toString()}")
                     synchronized(stateLock) { wantListening = false }
                 } finally {
                     releaseWakeLock()
@@ -502,7 +565,10 @@ class WakeWordService : Service() {
         }
     }
 
-    private fun isWakePhrase(text: String): Boolean = text.trim().lowercase(Locale.ROOT) in WAKE_PHRASES
+    private fun isWakePhrase(text: String): Boolean = normalizeHeard(text) in WAKE_PHRASES
+
+    private fun normalizeHeard(text: String): String =
+        text.trim().lowercase(Locale.ROOT).trim { it in ".,!?\"'" }
 
     private fun extractText(json: String?, field: String): String =
         runCatching {
@@ -520,6 +586,7 @@ class WakeWordService : Service() {
             wantListening = false
         }
         Log.d(TAG, "Wake phrase detected: \"$phrase\"")
+        publishStatus("Wake: heard '$phrase'")
 
         runCatching { record.stop() }
         vibrateBriefly()
@@ -572,6 +639,14 @@ class WakeWordService : Service() {
         const val ACTION_START_WAKE_WORD = "com.maddy.control.ACTION_START_WAKE_WORD"
         const val ACTION_STOP_WAKE_WORD = "com.maddy.control.ACTION_STOP_WAKE_WORD"
 
+        /** Broadcast carrying the latest one-line wake-word status for the UI. */
+        const val ACTION_WAKE_STATUS = "com.maddy.control.ACTION_WAKE_STATUS"
+        const val EXTRA_WAKE_STATUS = "com.maddy.control.EXTRA_WAKE_STATUS"
+
+        /** SharedPreferences file/key carrying the same status across activity restarts. */
+        const val PREFS_NAME = "maddy_prefs"
+        const val KEY_WAKE_STATUS = "wake_status"
+
         private const val CHANNEL_ID = "maddy_wake_word"
         private const val NOTIFICATION_ID = 1001
         private const val REQUEST_STOP = 2001
@@ -585,10 +660,20 @@ class WakeWordService : Service() {
         private const val WAKE_VIBRATION_MS = 60L
         private const val THREAD_NAME = "MaddyWakeWord"
 
-        /** Grammar-restricted recognizer: only the wake variants or unknown speech. */
+        /**
+         * Grammar-restricted recognizer. "maddy"/"maddie" are proper names that
+         * are out of vocabulary for vosk-model-small-en-us-0.15, so in-vocabulary
+         * neighbours a user saying "Hey Maddy" actually decodes to (mary,
+         * matthew, buddy, daddy, lady, …) are included as fallbacks; any of
+         * them counts as a wake. "[unk]" absorbs everything else.
+         */
         private const val GRAMMAR =
-            "[\"hey maddy\", \"hey maddie\", \"hey madi\", \"hey mary\", \"[unk]\"]"
+            "[\"hey maddy\", \"hey maddie\", \"hey madi\", \"hey mary\", \"hey matthew\", " +
+                "\"hey buddy\", \"hey daddy\", \"hey lady\", \"maddie\", \"maddy\", \"[unk]\"]"
 
-        private val WAKE_PHRASES = setOf("hey maddy", "hey maddie", "hey madi", "hey mary")
+        private val WAKE_PHRASES = setOf(
+            "hey maddy", "hey maddie", "hey madi", "hey mary", "hey matthew",
+            "hey buddy", "hey daddy", "hey lady", "maddie", "maddy",
+        )
     }
 }

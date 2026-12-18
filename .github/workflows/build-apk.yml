@@ -66,8 +66,19 @@ jobs:
             # The zip wraps the model in a vosk-model-small-en-us-0.15/ folder; the
             # assets/model-en-us/ directory must be the model root itself
             # (am/, conf/, graph/, ...) for StorageService.unpack to load it.
-            cp -R /tmp/vosk-model/vosk-model-small-en-us-0.15/. "$MODEL_DIR/"
+            # Locate that root by conf/model.conf instead of trusting the name.
+            MODEL_ROOT="$(dirname "$(find /tmp/vosk-model -name model.conf -path '*/conf/model.conf' | head -n 1)")"
+            if [ -z "$MODEL_ROOT" ] || [ ! -d "$MODEL_ROOT" ]; then
+              echo "ERROR: conf/model.conf not found in downloaded zip:"
+              ls -R /tmp/vosk-model | head -n 50
+              exit 1
+            fi
+            echo "Model root in zip: $MODEL_ROOT"
+            cp -R "$MODEL_ROOT"/. "$MODEL_DIR/"
             rm -rf /tmp/vosk-model /tmp/vosk-model-small-en-us-0.15.zip
+            # Fail the build rather than ship an APK whose model cannot load.
+            test -f "$MODEL_DIR/conf/model.conf"
+            test -f "$MODEL_DIR/am/final.mdl"
             ls "$MODEL_DIR"
           fi
 
