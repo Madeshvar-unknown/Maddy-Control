@@ -86,7 +86,13 @@ class MainActivity : Activity() {
 
     private data class StatusRow(val view: LinearLayout, val dot: TextView, val label: TextView)
 
-    private data class Reply(val action: String, val target: String, val value: String, val reply: String)
+    private data class Reply(
+        val action: String,
+        val target: String,
+        val value: String,
+        val reply: String,
+        val actions: List<Reply> = emptyList(),
+    )
 
     /** One dispatcher result: a status line, plus an optional extra chat bubble. */
     private data class Outcome(val log: String, val message: String? = null)
@@ -682,8 +688,9 @@ class MainActivity : Activity() {
         worker.execute {
             val reply = runCatching { parse(MaddyBridge.processInput(text)) }
                 .getOrElse { Reply("chat", "", "", "Native bridge unavailable: ${it.message}") }
-            val outcome = runCatching { dispatch(reply) }
-                .getOrElse { Outcome("action failed: ${it.message}") }
+            val outcome = runCatching {
+                if (reply.actions.isNotEmpty()) dispatchSequence(reply.actions) else dispatch(reply)
+            }.getOrElse { Outcome("action failed: ${it.message}") }
 
             main.post {
                 val bubbles = mutableListOf<String>()
@@ -705,13 +712,22 @@ class MainActivity : Activity() {
 
     private fun parse(raw: String): Reply {
         val json = JSONObject(raw.ifBlank { "{}" })
-        return Reply(
-            action = json.optString("action", "chat"),
-            target = json.optString("target"),
-            value = json.optString("value"),
-            reply = json.optString("reply"),
-        )
+        val base = parseReplyObject(json)
+        val array = json.optJSONArray("actions") ?: return base
+        val sequence = buildList {
+            for (index in 0 until array.length()) {
+                array.optJSONObject(index)?.let { add(parseReplyObject(it)) }
+            }
+        }
+        return base.copy(actions = sequence)
     }
+
+    private fun parseReplyObject(json: JSONObject): Reply = Reply(
+        action = json.optString("action", "chat"),
+        target = json.optString("target"),
+        value = json.optString("value"),
+        reply = json.optString("reply"),
+    )
 
     /** Runs [reply] on the worker thread; returns a status line for the log. */
     private fun dispatch(reply: Reply): Outcome {
@@ -751,6 +767,29 @@ class MainActivity : Activity() {
             }
             else -> Outcome("unknown action ${reply.action}")
         }
+    }
+
+    /**
+     * Runs a chained multi-toggle sequence on the current worker thread, leaving
+     * ColorOS time to finish the first Settings toggle and Back press before the
+     * next surface is opened.
+     */
+    private fun dispatchSequence(actions: List<Reply>): Outcome {
+        val logs = mutableListOf<String>()
+        actions.forEachIndexed { index, action ->
+            if (index > 0) {
+                try {
+                    Thread.sleep(TOGGLE_SEQUENCE_GAP_MS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    logs.add("sequence interrupted")
+                    return Outcome(logs.joinToString(" · "))
+                }
+            }
+            val outcome = dispatch(action)
+            if (outcome.log.isNotEmpty()) logs.add(outcome.log)
+        }
+        return Outcome(logs.joinToString(" · "))
     }
 
     /** Phase 3: any installed app, by package name or spoken label. */
@@ -944,5 +983,8 @@ class MainActivity : Activity() {
 
         /** Longest a single dictation may run before the mic resets. */
         const val LISTEN_TIMEOUT_MS = 15_000L
+
+        /** ColorOS settle gap between chained Settings-panel toggles. */
+        const val TOGGLE_SEQUENCE_GAP_MS = 900L
     }
 }

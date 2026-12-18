@@ -13,6 +13,9 @@ pub struct Action {
     pub target: String,
     pub value: String,
     pub reply: String,
+    /// Populated only for a chained multi-toggle command; omitted for single actions.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<Action>,
 }
 
 impl Action {
@@ -22,6 +25,18 @@ impl Action {
             target: target.to_string(),
             value: value.to_string(),
             reply,
+            actions: Vec::new(),
+        }
+    }
+
+    /// A sequence of two or more toggle actions with one combined spoken reply.
+    pub fn sequence(action: &str, actions: Vec<Action>, reply: String) -> Self {
+        Self {
+            action: action.to_string(),
+            target: String::new(),
+            value: String::new(),
+            reply,
+            actions,
         }
     }
 
@@ -47,6 +62,7 @@ pub fn parse(input: &str) -> Option<Action> {
     nav(&tokens)
         .or_else(|| dump(&tokens))
         .or_else(|| whatsapp(&tokens, input))
+        .or_else(|| multi_toggle(&tokens))
         .or_else(|| open_app(&tokens))
         .or_else(|| toggle(&tokens))
         .or_else(|| click_text(input))
@@ -210,6 +226,154 @@ fn polarity(tokens: &[String], index: usize) -> &'static str {
     best.map(|(_, value)| value).unwrap_or("toggle")
 }
 
+fn toggle_action(device: Device, value: &str) -> Action {
+    let reply = match value {
+        "on" => format!("Turning on {}.", device.label()),
+        "off" => format!("Turning off {}.", device.label()),
+        _ => format!("Toggling {}.", device.label()),
+    };
+    Action::new(device.action(), device.label(), value, reply)
+}
+
+/// Splits normalized tokens on chained toggle separators:
+/// `"and also"`, `"and then"`, `"then"`, `"and"`.
+fn split_toggle_segments(tokens: &[String]) -> Option<Vec<Vec<String>>> {
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    let mut saw_separator = false;
+    let mut index = 0;
+
+    while index < tokens.len() {
+        let next = tokens.get(index + 1).map(String::as_str);
+        let separator_len = if tokens[index] == "and" && next == Some("also") {
+            2
+        } else if tokens[index] == "and" && next == Some("then") {
+            2
+        } else if tokens[index] == "then" {
+            1
+        } else if tokens[index] == "and" {
+            1
+        } else {
+            0
+        };
+
+        if separator_len > 0 {
+            saw_separator = true;
+            if !current.is_empty() {
+                segments.push(std::mem::take(&mut current));
+            }
+            index += separator_len;
+        } else {
+            current.push(tokens[index].clone());
+            index += 1;
+        }
+    }
+
+    if !current.is_empty() {
+        segments.push(current);
+    }
+    if saw_separator { Some(segments) } else { None }
+}
+
+/// Parses one segment for a single non-negated device mention. A segment that
+/// carries no explicit state/verb inherits [inherited] from the previous one.
+fn parse_toggle_segment(
+    segment: &[String],
+    inherited: Option<&'static str>,
+) -> Option<(Device, &'static str)> {
+    let (index, device) = segment
+        .iter()
+        .enumerate()
+        .filter_map(|(index, token)| Device::from_token(token).map(|device| (index, device)))
+        .find(|(index, _)| !is_negated(segment, *index))?;
+
+    let has_state_word = segment
+        .iter()
+        .any(|token| ON_WORDS.contains(&token.as_str()) || OFF_WORDS.contains(&token.as_str()));
+    let has_toggle_verb = segment
+        .iter()
+        .any(|token| TOGGLE_VERBS.contains(&token.as_str()));
+    let value = if has_state_word {
+        polarity(segment, index)
+    } else if has_toggle_verb {
+        "toggle"
+    } else {
+        inherited.unwrap_or("toggle")
+    };
+    Some((device, value))
+}
+
+fn join_with_and(items: &[String]) -> String {
+    match items.len() {
+        0 => String::new(),
+        1 => items[0].clone(),
+        len => format!("{} and {}", items[..len - 1].join(", "), items[len - 1]),
+    }
+}
+
+fn combined_toggle_reply(intents: &[(Device, &'static str)]) -> String {
+    let all_same = intents.windows(2).all(|pair| pair[0].1 == pair[1].1);
+    if all_same {
+        let value = intents.first().map(|(_, value)| *value).unwrap_or("toggle");
+        let verb = match value {
+            "on" => "Turning on",
+            "off" => "Turning off",
+            _ => "Toggling",
+        };
+        let labels: Vec<String> = intents
+            .iter()
+            .map(|(device, _)| device.label().to_string())
+            .collect();
+        return format!("{verb} {}.", join_with_and(&labels));
+    }
+
+    let clauses: Vec<String> = intents
+        .iter()
+        .map(|(device, value)| {
+            let verb = match *value {
+                "on" => "turning on",
+                "off" => "turning off",
+                _ => "toggling",
+            };
+            format!("{verb} {}", device.label())
+        })
+        .collect();
+    format!("{}.", capitalize(&join_with_and(&clauses)))
+}
+
+/// Two or more toggle devices joined by a chained separator become one sequence.
+fn multi_toggle(tokens: &[String]) -> Option<Action> {
+    let segments = split_toggle_segments(tokens)?;
+    if segments.len() < 2 {
+        return None;
+    }
+    let has_verb = tokens
+        .iter()
+        .any(|token| TOGGLE_VERBS.contains(&token.as_str()));
+    if !has_verb {
+        return None;
+    }
+
+    let mut intents: Vec<(Device, &'static str)> = Vec::new();
+    let mut inherited: Option<&'static str> = None;
+    for segment in &segments {
+        if let Some((device, value)) = parse_toggle_segment(segment, inherited) {
+            inherited = Some(value);
+            intents.push((device, value));
+        }
+    }
+    if intents.len() < 2 {
+        return None;
+    }
+
+    let actions: Vec<Action> = intents
+        .iter()
+        .map(|(device, value)| toggle_action(*device, value))
+        .collect();
+    let reply = combined_toggle_reply(&intents);
+    Some(Action::sequence("multi_toggle", actions, reply))
+}
+
 fn toggle(tokens: &[String]) -> Option<Action> {
     let mentions: Vec<(usize, Device)> = tokens
         .iter()
@@ -229,12 +393,7 @@ fn toggle(tokens: &[String]) -> Option<Action> {
     // First mention that the speaker did not rule out.
     let (index, device) = *mentions.iter().find(|(index, _)| !is_negated(tokens, *index))?;
     let value = polarity(tokens, index);
-    let reply = match value {
-        "on" => format!("Turning on {}.", device.label()),
-        "off" => format!("Turning off {}.", device.label()),
-        _ => format!("Toggling {}.", device.label()),
-    };
-    Some(Action::new(device.action(), device.label(), value, reply))
+    Some(toggle_action(device, value))
 }
 
 // ---------------------------------------------------------------------------
@@ -759,6 +918,57 @@ mod tests {
         for key in ["action", "target", "value", "reply"] {
             assert!(json.contains(&format!("\"{key}\"")), "missing {key} in {json}");
         }
+        assert!(!json.contains("\"actions\""), "single action must stay unchanged: {json}");
+    }
+
+    #[test]
+    fn sequential_multi_toggle_inherits_and_overrides_state() {
+        let both = action("turn off wi-fi and also bluetooth");
+        assert_eq!(both.action, "multi_toggle");
+        assert_eq!(both.actions.len(), 2);
+        assert_eq!(both.actions[0].action, "toggle_wifi");
+        assert_eq!(both.actions[0].value, "off");
+        assert_eq!(both.actions[1].action, "toggle_bluetooth");
+        assert_eq!(both.actions[1].value, "off");
+        assert_eq!(both.reply, "Turning off Wi-Fi and Bluetooth.");
+        assert!(both.to_json().contains("\"actions\":["));
+
+        let mixed = action("turn off bluetooth and turn on wi-fi");
+        assert_eq!(mixed.action, "multi_toggle");
+        assert_eq!(mixed.actions.len(), 2);
+        assert_eq!(mixed.actions[0].action, "toggle_bluetooth");
+        assert_eq!(mixed.actions[0].value, "off");
+        assert_eq!(mixed.actions[1].action, "toggle_wifi");
+        assert_eq!(mixed.actions[1].value, "on");
+        assert_eq!(mixed.reply, "Turning off Bluetooth and turning on Wi-Fi.");
+
+        let data = action("turn on flashlight and then mobile data");
+        assert_eq!(data.actions.len(), 2);
+        assert_eq!(data.actions[0].action, "toggle_torch");
+        assert_eq!(data.actions[0].value, "on");
+        assert_eq!(data.actions[1].action, "toggle_data");
+        assert_eq!(data.actions[1].value, "on");
+
+        let toggle = action("toggle bluetooth and wifi");
+        assert_eq!(toggle.actions[0].value, "toggle");
+        assert_eq!(toggle.actions[1].value, "toggle");
+    }
+
+    #[test]
+    fn contrastive_single_toggle_is_never_split() {
+        let off = action("turn off bluetooth not wifi");
+        assert_eq!(off.action, "toggle_bluetooth");
+        assert_eq!(off.value, "off");
+        assert!(off.actions.is_empty());
+
+        let on = action("turn on wifi, not bluetooth");
+        assert_eq!(on.action, "toggle_wifi");
+        assert_eq!(on.value, "on");
+        assert!(on.actions.is_empty());
+
+        let and_not = action("turn off bluetooth and not wifi");
+        assert_eq!(and_not.action, "toggle_bluetooth");
+        assert_eq!(and_not.value, "off");
     }
 }
 
