@@ -203,6 +203,9 @@ class DeviceActions(context: Context) {
         return WhatsAppSend(opened, false, "link refused · WhatsApp opened -> $opened")
     }
 
+    /** Opens the WhatsApp chat for [contact] without a pre-filled message. */
+    fun openWhatsAppChat(contact: String): WhatsAppSend = sendWhatsAppMessage(contact, "")
+
     /** Fallback: just open WhatsApp so the user can pick the chat. */
     fun openWhatsApp(): Boolean {
         if (launchApp(WHATSAPP_PACKAGE)) return true

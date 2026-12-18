@@ -283,19 +283,23 @@ fn whatsapp(tokens: &[String], input: &str) -> Option<Action> {
     let at = tokens.iter().position(|token| token == "whatsapp")?;
     let first = tokens.first().map(String::as_str).unwrap_or("");
 
-    // Form 2: "message <contact> on whatsapp <message>".
+    // Form 2: "message <contact> on whatsapp [<message>]".
     if matches!(first, "message" | "msg" | "text" | "send") && at > 1 {
         if let Some(end) = tokens[..at]
             .iter()
             .position(|token| token == "on" || token == "in")
         {
-            let contact: Vec<&str> = tokens[1..end].iter().map(String::as_str).collect();
+            let contact: Vec<&str> = tokens[1..end]
+                .iter()
+                .filter(|token| !MESSAGE_LEAD_INS.contains(&token.as_str()))
+                .map(String::as_str)
+                .collect();
             let message: Vec<&str> = tokens[at + 1..].iter().map(String::as_str).collect();
-            return build_whatsapp(&contact, &message.join(" "), false);
+            return build_whatsapp(&contact, &message.join(" "));
         }
     }
 
-    // Form 1: "send whatsapp to <contact> saying <message>".
+    // Form 1: "send whatsapp to <contact> [saying <message>]".
     if matches!(first, "send" | "tell" | "text" | "msg" | "message") && at > 0 {
         let start = tokens[at + 1..]
             .iter()
@@ -312,36 +316,42 @@ fn whatsapp(tokens: &[String], input: &str) -> Option<Action> {
         let message = boundary
             .map(|end| raw_tail(input, &tokens[end]))
             .unwrap_or_default();
-        return build_whatsapp(&contact, &message, boundary.is_some());
+        return build_whatsapp(&contact, &message);
     }
 
-    // Form 3: "whatsapp <contact> <message>".
+    // Form 3: "whatsapp <contact> [<message>]".
     if at == 0 {
-        let contact: Vec<&str> = tokens[1..2].iter().map(String::as_str).collect();
+        let contact = tokens.get(1)?;
         let message: Vec<&str> = tokens[2..]
             .iter()
             .filter(|token| !FILLER_WORDS.contains(&token.as_str()))
             .map(String::as_str)
             .collect();
-        return build_whatsapp(&contact, &message.join(" "), false);
+        return build_whatsapp(&[contact.as_str()], &message.join(" "));
     }
 
     None
 }
 
-fn build_whatsapp(contact: &[&str], message: &str, has_marker: bool) -> Option<Action> {
+fn build_whatsapp(contact: &[&str], message: &str) -> Option<Action> {
     let name = contact.join(" ").trim().to_string();
     if name.is_empty() {
         return None;
     }
-    if !has_marker && message.trim().is_empty() && contact.len() < 2 {
-        return None;
-    }
     let display = title_case(&name);
+    let body = message.trim();
+    if body.is_empty() {
+        return Some(Action::new(
+            "whatsapp_open_chat",
+            &display,
+            "",
+            format!("Opening WhatsApp chat with {display}. What should I send?"),
+        ));
+    }
     Some(Action::new(
         "whatsapp_send",
         &display,
-        message.trim(),
+        body,
         format!("Sending WhatsApp message to {display}."),
     ))
 }
@@ -431,39 +441,97 @@ const APP_NAME_STOP_WORDS: &[&str] = &[
 /// Trailing words that are not part of the app name ("open the banking app").
 const APP_NAME_TRAILERS: &[&str] = &["app", "application", "please", "now"];
 
+/// Polite sentence openers ignored before a launch trigger.
+const POLITE_PREFIXES: &[&[&str]] = &[
+    &["can", "you"],
+    &["could", "you"],
+    &["would", "you"],
+    &["hey", "maddy"],
+    &["maddy"],
+    &["please"],
+];
+
+/// Launch phrases. Single-word triggers keep alias package mapping; multi-word
+/// conversational triggers forward the spoken app name to Kotlin.
+const LAUNCH_TRIGGERS: &[&[&str]] = &[
+    &["open"],
+    &["launch"],
+    &["start"],
+    &["run"],
+    &["go", "to"],
+    &["switch", "to"],
+    &["take", "me", "to"],
+    &["show", "me"],
+];
+
+fn strip_polite_prefix(mut tokens: &[String]) -> &[String] {
+    'outer: loop {
+        for prefix in POLITE_PREFIXES {
+            if tokens.len() >= prefix.len()
+                && prefix
+                    .iter()
+                    .zip(tokens.iter())
+                    .all(|(word, token)| *word == token.as_str())
+            {
+                tokens = &tokens[prefix.len()..];
+                continue 'outer;
+            }
+        }
+        return tokens;
+    }
+}
+
+/// Returns `(start_index, length)` of the earliest launch trigger in [tokens].
+fn find_launch_trigger(tokens: &[String]) -> Option<(usize, usize)> {
+    for index in 0..tokens.len() {
+        for trigger in LAUNCH_TRIGGERS {
+            let end = index + trigger.len();
+            if end <= tokens.len()
+                && trigger
+                    .iter()
+                    .zip(&tokens[index..end])
+                    .all(|(word, token)| *word == token.as_str())
+            {
+                return Some((index, trigger.len()));
+            }
+        }
+    }
+    None
+}
+
 fn open_app(tokens: &[String]) -> Option<Action> {
-    let verb = tokens
-        .iter()
-        .position(|token| matches!(token.as_str(), "open" | "launch" | "start" | "run"))?;
-    let rest = skip_filler(&tokens[verb + 1..]);
+    let tokens = strip_polite_prefix(tokens);
+    let (trigger_start, trigger_len) = find_launch_trigger(tokens)?;
+    let rest = skip_filler(&tokens[trigger_start + trigger_len..]);
     if rest.is_empty() {
         return None;
     }
 
-    // Known aliases keep their package name, so Phase 2 launches stay exact.
-    for token in rest {
-        if let Some((_, package, display)) = APP_ALIASES
-            .iter()
-            .find(|(alias, _, _)| alias == token)
-        {
-            return Some(Action::new(
-                "open_app",
-                package,
-                "",
-                format!("Opening {display}."),
-            ));
+    // Existing single-word triggers keep their package alias mapping.
+    if trigger_len == 1 {
+        for token in rest {
+            if let Some((_, package, display)) = APP_ALIASES
+                .iter()
+                .find(|(alias, _, _)| alias == token)
+            {
+                return Some(Action::new(
+                    "open_app",
+                    package,
+                    "",
+                    format!("Opening {display}."),
+                ));
+            }
         }
     }
 
-    // Unknown app: hand the spoken name to Kotlin, which resolves it against the
-    // installed launcher activities. Anything that does not look like an app
-    // name is left to the model.
+    // Unknown or conversationally named app: hand the spoken name to Kotlin,
+    // which resolves it against the installed launcher activities.
     let mut name: Vec<&str> = rest
         .iter()
         .take(MAX_APP_NAME_WORDS)
         .map(String::as_str)
         .collect();
-    while name.len() > 1 && APP_NAME_TRAILERS.contains(&name[name.len() - 1]) {
+    while !name.is_empty() && APP_NAME_TRAILERS.contains(&name[name.len() - 1]) {
         name.pop();
     }
     if name.is_empty() || name.iter().any(|word| APP_NAME_STOP_WORDS.contains(word)) {
@@ -635,6 +703,54 @@ mod tests {
         assert_eq!(short.action, "whatsapp_send");
         assert_eq!(short.target, "John");
         assert_eq!(short.value, "hello there");
+    }
+
+    #[test]
+    fn incomplete_whatsapp_opens_chat_and_asks_for_message() {
+        for input in [
+            "send whatsapp to mom",
+            "whatsapp mom",
+            "message mom on whatsapp",
+        ] {
+            let action = action(input);
+            assert_eq!(action.action, "whatsapp_open_chat", "{input}");
+            assert_eq!(action.target, "Mom", "{input}");
+            assert_eq!(action.value, "", "{input}");
+            assert_eq!(
+                action.reply,
+                "Opening WhatsApp chat with Mom. What should I send?",
+                "{input}"
+            );
+        }
+        assert!(parse("whatsapp").is_none());
+    }
+
+    #[test]
+    fn conversational_and_polite_open_app_phrases() {
+        let fake = action("open the fake app please");
+        assert_eq!(fake.action, "open_app");
+        assert_eq!(fake.target, "fake");
+
+        for input in [
+            "go to YouTube",
+            "can you go to WhatsApp",
+            "could you please open the fake app",
+            "hey maddy launch Spotify",
+            "maddy start calculator",
+            "switch to Instagram",
+            "take me to Netflix",
+            "show me Discord",
+        ] {
+            let action = action(input);
+            assert_eq!(action.action, "open_app", "{input}");
+        }
+
+        assert_eq!(action("go to YouTube").target, "youtube");
+        assert_eq!(action("can you go to WhatsApp").target, "whatsapp");
+        assert_eq!(action("switch to Instagram").target, "instagram");
+        assert_eq!(action("take me to Netflix").target, "netflix");
+        assert_eq!(action("show me Discord").target, "discord");
+        assert_eq!(action("open YouTube").target, "com.google.android.youtube");
     }
 
     #[test]

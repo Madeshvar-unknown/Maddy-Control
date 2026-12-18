@@ -521,6 +521,7 @@ class MainActivity : Activity() {
 
         val started = runCatching { engine.startListening(intent) }.isSuccess
         if (!started) {
+            releaseRecognizer()
             setListening(false)
             log("Voice input failed to start.")
             return
@@ -540,8 +541,17 @@ class MainActivity : Activity() {
     }
 
     private fun stopListening() {
-        runCatching { recognizer?.cancel() }
+        releaseRecognizer()
         setListening(false)
+    }
+
+    /** Cancels and destroys the active recognizer so the next tap starts fresh. */
+    private fun releaseRecognizer() {
+        val old = recognizer ?: return
+        recognizer = null
+        runCatching { old.setRecognitionListener(null) }
+        runCatching { old.cancel() }
+        runCatching { old.destroy() }
     }
 
     private fun setListening(active: Boolean) {
@@ -555,7 +565,7 @@ class MainActivity : Activity() {
     /** Resets the mic if the recognizer never reports back. */
     private val listenTimeout = Runnable {
         if (listening) {
-            runCatching { recognizer?.cancel() }
+            releaseRecognizer()
             setListening(false)
             log("Voice input timed out.")
         }
@@ -574,6 +584,7 @@ class MainActivity : Activity() {
 
         override fun onError(error: Int) {
             setListening(false)
+            releaseRecognizer()
             val reason = speechError(error)
             log("Voice input: $reason")
             addBubble(LABEL_MADDY, "I didn't catch that ($reason). Try again or type it.")
@@ -675,10 +686,15 @@ class MainActivity : Activity() {
                 .getOrElse { Outcome("action failed: ${it.message}") }
 
             main.post {
-                val line = reply.reply.ifBlank { "Done." }
-                addBubble(LABEL_MADDY, line)
-                speak(line)
-                outcome.message?.let {
+                val bubbles = mutableListOf<String>()
+                if (reply.action != "open_app") {
+                    bubbles.add(reply.reply.ifBlank { "Done." })
+                }
+                outcome.message?.let { bubbles.add(it) }
+                if (bubbles.isEmpty()) {
+                    bubbles.add(reply.reply.ifBlank { "Done." })
+                }
+                bubbles.forEach {
                     addBubble(LABEL_MADDY, it)
                     speak(it)
                 }
@@ -717,6 +733,7 @@ class MainActivity : Activity() {
             }
             "open_app" -> launchAppByName(reply.target)
             "whatsapp_send" -> sendWhatsApp(reply.target, reply.value)
+            "whatsapp_open_chat" -> openWhatsAppChat(reply.target)
             "press_back" -> Outcome("back -> ${service?.pressBack() ?: false}")
             "press_home" -> Outcome("home -> ${service?.pressHome() ?: false}")
             "click_text" -> Outcome("click \"${reply.target}\" -> ${service?.clickByText(reply.target) ?: false}")
@@ -739,16 +756,36 @@ class MainActivity : Activity() {
     /** Phase 3: any installed app, by package name or spoken label. */
     private fun launchAppByName(target: String): Outcome {
         val result = runCatching { actions.resolveAndLaunch(target) }
-            .getOrElse { return Outcome("launch failed: ${it.message}") }
+            .getOrElse {
+                return Outcome(
+                    "launch failed: ${it.message}",
+                    "I couldn't find an app named \"$target\".",
+                )
+            }
 
         return if (result.launched) {
-            Outcome("launch ${result.label ?: target} (${result.packageName}) -> true")
+            val label = result.label?.takeIf { it.isNotBlank() } ?: target
+            Outcome(
+                "launch $label (${result.packageName}) -> true",
+                "Opening $label.",
+            )
         } else {
             Outcome(
                 "launch \"$target\" -> false",
                 "I couldn't find an app named \"$target\".",
             )
         }
+    }
+
+    /** Incomplete WhatsApp command: open the contact's chat without text. */
+    private fun openWhatsAppChat(contact: String): Outcome {
+        if (contact.isNotBlank() && !actions.hasContactsPermission()) {
+            requestContactsPermissionOnce()
+            val opened = actions.openWhatsApp()
+            return Outcome("whatsapp: contacts permission needed · opened WhatsApp -> $opened")
+        }
+        val result = actions.openWhatsAppChat(contact)
+        return Outcome("whatsapp open chat for $contact -> ${result.started} · ${result.detail}")
     }
 
     /** Phase 3: contact lookup, WhatsApp intent, then one Send tap. */
