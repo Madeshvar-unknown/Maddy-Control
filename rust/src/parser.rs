@@ -46,6 +46,7 @@ pub fn parse(input: &str) -> Option<Action> {
 
     nav(&tokens)
         .or_else(|| dump(&tokens))
+        .or_else(|| whatsapp(&tokens, input))
         .or_else(|| open_app(&tokens))
         .or_else(|| toggle(&tokens))
         .or_else(|| click_text(input))
@@ -102,6 +103,7 @@ fn phrase(words: &[String]) -> Option<&'static str> {
         ("dump", "screen") => Some("dump"),
         ("flash", "torch") => Some("torch"),
         ("wi", "fis") => Some("wifi"),
+        ("whats", "app") | ("what", "sapp") | ("whats", "up") => Some("whatsapp"),
         _ => None,
     }
 }
@@ -266,7 +268,129 @@ fn dump(tokens: &[String]) -> Option<Action> {
 }
 
 // ---------------------------------------------------------------------------
-// "open youtube" -> package name.
+// "send whatsapp to Riya saying I'm late" -> whatsapp_send.
+// ---------------------------------------------------------------------------
+
+/// Words that end the contact name and start the message.
+const MESSAGE_MARKERS: &[&str] = &["saying", "say", "that", "message", "msg", "text", "with"];
+
+/// Words skipped between the WhatsApp verb and the contact name.
+const MESSAGE_LEAD_INS: &[&str] = &[
+    "to", "a", "an", "the", "my", "our", "message", "msg", "text", "whatsapp", "please",
+];
+
+fn whatsapp(tokens: &[String], input: &str) -> Option<Action> {
+    let at = tokens.iter().position(|token| token == "whatsapp")?;
+    let first = tokens.first().map(String::as_str).unwrap_or("");
+
+    // Form 2: "message <contact> on whatsapp <message>".
+    if matches!(first, "message" | "msg" | "text" | "send") && at > 1 {
+        if let Some(end) = tokens[..at]
+            .iter()
+            .position(|token| token == "on" || token == "in")
+        {
+            let contact: Vec<&str> = tokens[1..end].iter().map(String::as_str).collect();
+            let message: Vec<&str> = tokens[at + 1..].iter().map(String::as_str).collect();
+            return build_whatsapp(&contact, &message.join(" "), false);
+        }
+    }
+
+    // Form 1: "send whatsapp to <contact> saying <message>".
+    if matches!(first, "send" | "tell" | "text" | "msg" | "message") && at > 0 {
+        let start = tokens[at + 1..]
+            .iter()
+            .position(|token| !MESSAGE_LEAD_INS.contains(&token.as_str()))
+            .map(|offset| at + 1 + offset)?;
+        let boundary = tokens[start..]
+            .iter()
+            .position(|token| MESSAGE_MARKERS.contains(&token.as_str()))
+            .map(|offset| start + offset);
+        let contact: Vec<&str> = match boundary {
+            Some(end) => tokens[start..end].iter().map(String::as_str).collect(),
+            None => tokens[start..].iter().map(String::as_str).collect(),
+        };
+        let message = boundary
+            .map(|end| raw_tail(input, &tokens[end]))
+            .unwrap_or_default();
+        return build_whatsapp(&contact, &message, boundary.is_some());
+    }
+
+    // Form 3: "whatsapp <contact> <message>".
+    if at == 0 {
+        let contact: Vec<&str> = tokens[1..2].iter().map(String::as_str).collect();
+        let message: Vec<&str> = tokens[2..]
+            .iter()
+            .filter(|token| !FILLER_WORDS.contains(&token.as_str()))
+            .map(String::as_str)
+            .collect();
+        return build_whatsapp(&contact, &message.join(" "), false);
+    }
+
+    None
+}
+
+fn build_whatsapp(contact: &[&str], message: &str, has_marker: bool) -> Option<Action> {
+    let name = contact.join(" ").trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    if !has_marker && message.trim().is_empty() && contact.len() < 2 {
+        return None;
+    }
+    let display = title_case(&name);
+    Some(Action::new(
+        "whatsapp_send",
+        &display,
+        message.trim(),
+        format!("Sending WhatsApp message to {display}."),
+    ))
+}
+
+/// Everything after the last occurrence of [marker] in the raw input, so the
+/// message keeps its own capitalisation and apostrophes.
+fn raw_tail(input: &str, marker: &str) -> String {
+    let lower = input.to_lowercase();
+    let mut search_from = 0;
+    let mut cut = None;
+    while let Some(found) = lower[search_from..].find(marker) {
+        let start = search_from + found;
+        let end = start + marker.len();
+        let before_ok = start == 0
+            || !lower[..start]
+                .chars()
+                .next_back()
+                .map(|c| c.is_alphanumeric())
+                .unwrap_or(false);
+        let after_ok = !lower[end..]
+            .chars()
+            .next()
+            .map(|c| c.is_alphanumeric())
+            .unwrap_or(false);
+        if before_ok && after_ok {
+            cut = Some(end);
+        }
+        search_from = end;
+    }
+    match cut {
+        Some(end) => input[end..]
+            .trim()
+            .trim_matches(|c: char| c == ',' || c == ':' || c == '-' || c == '"' || c == '\'')
+            .trim()
+            .to_string(),
+        None => String::new(),
+    }
+}
+
+/// "riya sharma" -> "Riya Sharma" for the spoken reply.
+fn title_case(text: &str) -> String {
+    text.split_whitespace()
+        .map(capitalize)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+// ---------------------------------------------------------------------------
+// "open <any app>" -> package name, or the spoken name for Kotlin to resolve.
 // ---------------------------------------------------------------------------
 
 /// (spoken alias, package, display name). Covers the apps the K13 ships with.
@@ -292,11 +416,32 @@ const APP_ALIASES: &[(&str, &str, &str)] = &[
     ("messages", "com.google.android.apps.messaging", "Messages"),
 ];
 
+/// Leading words that are never part of an app name.
+const FILLER_WORDS: &[&str] = &["the", "a", "an", "my", "our", "this", "that", "please"];
+
+/// Longest spoken app name forwarded to Kotlin ("open google play store").
+const MAX_APP_NAME_WORDS: usize = 4;
+
+/// Words that mean the sentence is not an app launch ("open it for me").
+const APP_NAME_STOP_WORDS: &[&str] = &[
+    "it", "them", "me", "us", "up", "again", "now", "then", "and", "for", "to", "with", "please",
+    "door", "window", "menu", "anymore", "later",
+];
+
+/// Trailing words that are not part of the app name ("open the banking app").
+const APP_NAME_TRAILERS: &[&str] = &["app", "application", "please", "now"];
+
 fn open_app(tokens: &[String]) -> Option<Action> {
     let verb = tokens
         .iter()
         .position(|token| matches!(token.as_str(), "open" | "launch" | "start" | "run"))?;
-    for token in &tokens[verb + 1..] {
+    let rest = skip_filler(&tokens[verb + 1..]);
+    if rest.is_empty() {
+        return None;
+    }
+
+    // Known aliases keep their package name, so Phase 2 launches stay exact.
+    for token in rest {
         if let Some((_, package, display)) = APP_ALIASES
             .iter()
             .find(|(alias, _, _)| alias == token)
@@ -309,7 +454,48 @@ fn open_app(tokens: &[String]) -> Option<Action> {
             ));
         }
     }
-    None
+
+    // Unknown app: hand the spoken name to Kotlin, which resolves it against the
+    // installed launcher activities. Anything that does not look like an app
+    // name is left to the model.
+    let mut name: Vec<&str> = rest
+        .iter()
+        .take(MAX_APP_NAME_WORDS)
+        .map(String::as_str)
+        .collect();
+    while name.len() > 1 && APP_NAME_TRAILERS.contains(&name[name.len() - 1]) {
+        name.pop();
+    }
+    if name.is_empty() || name.iter().any(|word| APP_NAME_STOP_WORDS.contains(word)) {
+        return None;
+    }
+
+    let spoken = name.join(" ");
+    let display = capitalize(&spoken);
+    Some(Action::new(
+        "open_app",
+        &spoken,
+        "",
+        format!("Opening {display}."),
+    ))
+}
+
+/// Drops leading articles and possessives ("open the camera", "open my bank").
+fn skip_filler(tokens: &[String]) -> &[String] {
+    let mut start = 0;
+    while start < tokens.len() && FILLER_WORDS.contains(&tokens[start].as_str()) {
+        start += 1;
+    }
+    &tokens[start..]
+}
+
+/// Upper-cases the first character, leaving the rest of the phrase untouched.
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -416,7 +602,39 @@ mod tests {
     fn conversational_input_is_left_to_the_model() {
         assert!(parse("my wifi is broken").is_none());
         assert!(parse("hey maddy how are you").is_none());
+        assert!(parse("open it for me").is_none());
         assert!(parse("").is_none());
+    }
+
+    #[test]
+    fn unknown_apps_are_forwarded_by_spoken_name() {
+        let app = action("open my banking app");
+        assert_eq!(app.action, "open_app");
+        assert_eq!(app.target, "banking");
+        assert_eq!(app.reply, "Opening Banking.");
+
+        let store = action("launch google play store");
+        assert_eq!(store.target, "google play store");
+        assert_eq!(store.action, "open_app");
+    }
+
+    #[test]
+    fn whatsapp_send_forms() {
+        let spoken = action("send whatsapp to Riya Sharma saying I am late");
+        assert_eq!(spoken.action, "whatsapp_send");
+        assert_eq!(spoken.target, "Riya Sharma");
+        assert_eq!(spoken.value, "I am late");
+        assert_eq!(spoken.reply, "Sending WhatsApp message to Riya Sharma.");
+
+        let middle = action("message john on whatsapp running late");
+        assert_eq!(middle.action, "whatsapp_send");
+        assert_eq!(middle.target, "John");
+        assert_eq!(middle.value, "running late");
+
+        let short = action("whatsapp john hello there");
+        assert_eq!(short.action, "whatsapp_send");
+        assert_eq!(short.target, "John");
+        assert_eq!(short.value, "hello there");
     }
 
     #[test]

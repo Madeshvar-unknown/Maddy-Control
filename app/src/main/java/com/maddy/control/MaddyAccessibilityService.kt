@@ -6,6 +6,7 @@ import android.content.Intent
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -333,6 +334,92 @@ class MaddyAccessibilityService : AccessibilityService() {
         if (activePackage.isNotEmpty() && activePackage != packageName) pressBack()
     }
 
+    // -----------------------------------------------------------------------
+    // Phase 3: hands-free WhatsApp "Send".
+    // -----------------------------------------------------------------------
+
+    /**
+     * Waits about a second for the WhatsApp chat to render, then taps its Send
+     * button once. Returns false when the chat never became ready, so a missing
+     * screen never turns into repeated taps.
+     *
+     * Blocks for up to ~2.5 s; call it off the main thread.
+     */
+    fun autoClickSendButton(): Boolean {
+        if (lastSendClickAt != 0L && SystemClock.uptimeMillis() - lastSendClickAt < SEND_COOLDOWN_MS) {
+            return false
+        }
+
+        repeat(SEND_ATTEMPTS) { attempt ->
+            Thread.sleep(if (attempt == 0) 1_000L else 250L)
+            // The chat screen is only ready when WhatsApp is in front, has a
+            // composer, and is showing a clickable Send affordance.
+            if (!whatsAppInFront() || !chatComposerVisible()) return@repeat
+            val send = findSendButton() ?: return@repeat
+            lastSendClickAt = SystemClock.uptimeMillis()
+            return clickNode(send) || tapCentre(send)
+        }
+        return false
+    }
+
+    private fun whatsAppInFront(): Boolean {
+        val active = rootInActiveWindow?.packageName?.toString().orEmpty()
+        return active == WHATSAPP_PACKAGE
+    }
+
+    /** True while the message composer (an editable field) is on screen. */
+    private fun chatComposerVisible(): Boolean {
+        val roots = rootsFor(setOf(WHATSAPP_PACKAGE))
+        for (root in roots) {
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            queue.addLast(root)
+            while (queue.isNotEmpty()) {
+                val node = queue.removeFirst()
+                if (node.isVisibleToUser && node.isEditable && node.isEnabled) return true
+                for (index in 0 until node.childCount) {
+                    node.getChild(index)?.let(queue::addLast)
+                }
+            }
+        }
+        return false
+    }
+
+    /** The WhatsApp send button: `com.whatsapp:id/send` or a "Send" description. */
+    private fun findSendButton(): AccessibilityNodeInfo? {
+        var byId: AccessibilityNodeInfo? = null
+        for (root in rootsFor(setOf(WHATSAPP_PACKAGE))) {
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            queue.addLast(root)
+            while (queue.isNotEmpty()) {
+                val node = queue.removeFirst()
+                if (node.isVisibleToUser) {
+                    val viewId = node.viewIdResourceName.orEmpty()
+                    if (viewId == WHATSAPP_SEND_ID) return node
+                    if (byId == null) {
+                        val description = node.contentDescription?.toString().orEmpty()
+                        if (description.contains("send", ignoreCase = true) &&
+                            (node.isClickable || clickableAncestor(node) != null)
+                        ) {
+                            byId = node
+                        }
+                    }
+                }
+                for (index in 0 until node.childCount) {
+                    node.getChild(index)?.let(queue::addLast)
+                }
+            }
+        }
+        return byId
+    }
+
+    /** Last resort for a node with no click action: tap the middle of its bounds. */
+    private fun tapCentre(node: AccessibilityNodeInfo): Boolean {
+        val bounds = Rect()
+        node.getBoundsInScreen(bounds)
+        if (bounds.isEmpty) return false
+        return tap(bounds.centerX().toFloat(), bounds.centerY().toFloat())
+    }
+
     /** Returns a compact JSON array of the visible nodes in the active window. */
     fun dumpScreen(): String {
         val nodes = JSONArray()
@@ -373,6 +460,20 @@ class MaddyAccessibilityService : AccessibilityService() {
 
         /** Nodes inspected when looking for a settings switch. */
         private const val NODE_SCAN_BUDGET = 400
+
+        /** WhatsApp's chat package and send-button view id. */
+        private const val WHATSAPP_PACKAGE = "com.whatsapp"
+        private const val WHATSAPP_SEND_ID = "com.whatsapp:id/send"
+
+        /** Composer checks before giving up on a chat that never opened. */
+        private const val SEND_ATTEMPTS = 8
+
+        /** Minimum gap between two Send taps, so a stale screen cannot be spammed. */
+        private const val SEND_COOLDOWN_MS = 2_000L
+
+        /** Uptime of the last Send tap; 0 while nothing was tapped yet. */
+        @Volatile
+        private var lastSendClickAt: Long = 0L
 
         /** Result of the last settings toggle; shown on the dashboard status line. */
         @Volatile

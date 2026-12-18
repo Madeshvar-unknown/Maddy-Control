@@ -1,13 +1,21 @@
 package com.maddy.control
 
+import android.Manifest
 import android.app.Activity
 import android.content.ComponentName
 import android.content.Intent
+import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
 import android.util.Log
 import android.view.Gravity
 import android.view.View
@@ -19,6 +27,9 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -26,8 +37,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 /**
- * Phase 2 dashboard: the same Phase 1 device proofs plus a live status row for
- * the local llama-server and a command box wired to the Rust core.
+ * Phase 3 assistant: scrollable chat history, mic input, spoken replies and
+ * any-app launching, all on top of the unchanged Phase 1/2 device proofs.
  */
 class MainActivity : Activity() {
 
@@ -38,9 +49,25 @@ class MainActivity : Activity() {
     private lateinit var serverText: TextView
     private lateinit var toggleText: TextView
     private lateinit var inputView: EditText
-    private lateinit var replyView: TextView
+    private lateinit var micButton: Button
+    private lateinit var chatScroll: ScrollView
+    private lateinit var chatContainer: LinearLayout
     private lateinit var logView: TextView
     private lateinit var dumpView: TextView
+    private lateinit var debugPanel: LinearLayout
+    private lateinit var debugHeader: TextView
+    private lateinit var voiceChip: TextView
+
+    private lateinit var prefs: SharedPreferences
+    private var voiceReplyOn = true
+
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+
+    private var recognizer: SpeechRecognizer? = null
+    private var listening = false
+
+    private var askedContacts = false
 
     private val main = Handler(Looper.getMainLooper())
     private val torchOn = AtomicBoolean(false)
@@ -61,10 +88,17 @@ class MainActivity : Activity() {
 
     private data class Reply(val action: String, val target: String, val value: String, val reply: String)
 
+    /** One dispatcher result: a status line, plus an optional extra chat bubble. */
+    private data class Outcome(val log: String, val message: String? = null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         actions = DeviceActions(this)
+        prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        voiceReplyOn = prefs.getBoolean(KEY_VOICE_REPLY, true)
         setContentView(buildDashboard())
+        initTts()
+        addBubble(LABEL_MADDY, "Ready. Tap the mic or type a command.")
     }
 
     override fun onResume() {
@@ -80,10 +114,18 @@ class MainActivity : Activity() {
         main.removeCallbacks(statusTick)
         healthTick?.cancel(false)
         healthTick = null
+        stopListening()
     }
 
     override fun onDestroy() {
         main.removeCallbacks(statusTick)
+        main.removeCallbacks(listenTimeout)
+        stopListening()
+        recognizer?.destroy()
+        recognizer = null
+        stopSpeaking()
+        tts?.shutdown()
+        tts = null
         worker.shutdownNow()
         health.shutdownNow()
         super.onDestroy()
@@ -92,107 +134,102 @@ class MainActivity : Activity() {
     private fun buildDashboard(): View {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(24), dp(32), dp(24), dp(16))
+            setPadding(dp(20), dp(28), dp(20), dp(12))
             setBackgroundColor(getColor(R.color.background))
         }
 
-        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-
-        content.addView(TextView(this).apply {
-            text = getString(R.string.app_name)
-            setTextColor(getColor(R.color.text_primary))
-            textSize = 26f
-            setTypeface(typeface, Typeface.BOLD)
-        })
-        content.addView(TextView(this).apply {
-            text = "Phase 2 · local agent"
-            setTextColor(getColor(R.color.text_secondary))
-            textSize = 13f
-            setPadding(0, dp(2), 0, dp(20))
-        })
+        root.addView(buildHeader())
 
         val accessibility = statusRow()
         statusDot = accessibility.dot
         statusText = accessibility.label
-        content.addView(accessibility.view)
+        root.addView(accessibility.view)
 
         val server = statusRow()
         serverDot = server.dot
         serverText = server.label
         server.label.text = "llama-server · …"
-        content.addView(server.view)
+        root.addView(server.view)
 
         toggleText = TextView(this).apply {
             text = "Last toggle · ${MaddyAccessibilityService.lastToggleReport}"
             setTextColor(getColor(R.color.text_secondary))
             typeface = Typeface.MONOSPACE
-            textSize = 12f
-            setPadding(0, 0, 0, dp(8))
+            textSize = 11f
+            setPadding(0, dp(2), 0, dp(6))
         }
-        content.addView(toggleText)
+        root.addView(toggleText)
 
-        content.addView(buildInputRow())
-        content.addView(buildReplyView())
-
-        content.addView(sectionLabel("PHASE 1 TESTS"))
-        content.addView(actionButton("Open Accessibility Settings") { openAccessibilitySettings() })
-        content.addView(actionButton("Test Tap Center") { testTapCenter() })
-        content.addView(actionButton("Toggle Flashlight") { toggleTorch() })
-        content.addView(actionButton("Toggle Wi-Fi (Settings)") { toggleQuickTile("Wi-Fi") })
-        content.addView(actionButton("Toggle Bluetooth (Settings)") { toggleQuickTile("Bluetooth") })
-        content.addView(actionButton("Dump Screen JSON") { dumpScreen() })
+        chatContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        chatScroll = ScrollView(this).apply {
+            addView(chatContainer)
+            isFillViewport = true
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        root.addView(
+            chatScroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f),
+        )
 
         logView = TextView(this).apply {
             text = "Ready."
             setTextColor(getColor(R.color.text_secondary))
             typeface = Typeface.MONOSPACE
-            textSize = 12f
-            setPadding(0, dp(12), 0, 0)
-        }
-        content.addView(logView)
-
-        root.addView(ScrollView(this).apply {
-            addView(content)
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-        })
-
-        root.addView(TextView(this).apply {
-            text = "SCREEN DUMP"
-            setTextColor(getColor(R.color.text_secondary))
             textSize = 11f
-            letterSpacing = 0.1f
-            setPadding(0, dp(16), 0, dp(8))
-        })
-
-        dumpView = TextView(this).apply {
-            text = "[]"
-            setTextColor(getColor(R.color.text_primary))
-            typeface = Typeface.MONOSPACE
-            textSize = 10f
-            setTextIsSelectable(true)
-            setPadding(dp(12), dp(12), dp(12), dp(12))
+            setPadding(0, dp(4), 0, dp(4))
         }
-        root.addView(ScrollView(this).apply {
-            setBackgroundColor(getColor(R.color.surface))
-            addView(dumpView)
-        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(200)))
+        root.addView(logView)
 
+        root.addView(buildInputRow())
+        root.addView(buildDebugSection())
         return root
+    }
+
+    private fun buildHeader(): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(14))
+        }
+
+        val titles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        titles.addView(TextView(this).apply {
+            text = getString(R.string.app_name)
+            setTextColor(getColor(R.color.text_primary))
+            textSize = 24f
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        titles.addView(TextView(this).apply {
+            text = "Phase 3 · local agent"
+            setTextColor(getColor(R.color.text_secondary))
+            textSize = 12f
+        })
+        row.addView(titles, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        voiceChip = TextView(this).apply {
+            textSize = 11f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            setOnClickListener { toggleVoiceReply() }
+        }
+        styleVoiceChip()
+        row.addView(voiceChip)
+        return row
     }
 
     private fun statusRow(): StatusRow {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(8))
+            setPadding(0, 0, 0, dp(6))
         }
         val dot = TextView(this).apply {
             text = "●"
-            textSize = 16f
+            textSize = 15f
             setPadding(0, 0, dp(8), 0)
         }
         val label = TextView(this).apply {
-            textSize = 14f
+            textSize = 13f
             setTypeface(typeface, Typeface.BOLD)
         }
         row.addView(dot)
@@ -204,7 +241,7 @@ class MainActivity : Activity() {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(8), 0, dp(8))
+            setPadding(0, dp(6), 0, dp(6))
         }
         inputView = EditText(this).apply {
             hint = "Tell Maddy what to do…"
@@ -222,43 +259,542 @@ class MainActivity : Activity() {
             }
         }
         row.addView(inputView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        micButton = Button(this).apply {
+            text = MIC_IDLE
+            isAllCaps = false
+            textSize = 13f
+            setOnClickListener { onMicTapped() }
+        }
+        row.addView(micButton)
+
         row.addView(Button(this).apply {
             text = "Send"
             isAllCaps = false
+            textSize = 13f
             setOnClickListener { sendInput() }
         })
         return row
     }
 
-    private fun buildReplyView(): View = TextView(this).apply {
-        replyView = this
-        text = "Maddy: ready."
-        setTextColor(getColor(R.color.text_primary))
-        textSize = 14f
-        setPadding(dp(12), dp(12), dp(12), dp(12))
-        setBackgroundColor(getColor(R.color.surface))
+    /** Collapsed by default so the chat stays the focus of the screen. */
+    private fun buildDebugSection(): View {
+        val wrapper = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        debugHeader = TextView(this).apply {
+            text = "$DEBUG_COLLAPSED  Debug & Phase 1 Tests"
+            setTextColor(getColor(R.color.text_secondary))
+            textSize = 12f
+            letterSpacing = 0.06f
+            setPadding(0, dp(10), 0, dp(8))
+            setOnClickListener { setDebugExpanded(debugPanel.visibility != View.VISIBLE) }
+        }
+        wrapper.addView(debugHeader)
+
+        debugPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, 0, dp(4))
+        }
+
+        content.addView(actionButton("Open Accessibility Settings") { openAccessibilitySettings() })
+        content.addView(actionButton("Test Tap Center") { testTapCenter() })
+        content.addView(actionButton("Toggle Flashlight") { toggleTorch() })
+        content.addView(actionButton("Toggle Wi-Fi (Settings)") { toggleQuickTile("Wi-Fi") })
+        content.addView(actionButton("Toggle Bluetooth (Settings)") { toggleQuickTile("Bluetooth") })
+        content.addView(actionButton("Dump Screen JSON") { dumpScreen() })
+
+        content.addView(sectionLabel("SCREEN DUMP"))
+        dumpView = TextView(this).apply {
+            text = "[]"
+            setTextColor(getColor(R.color.text_primary))
+            typeface = Typeface.MONOSPACE
+            textSize = 9f
+            setTextIsSelectable(true)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+        }
+        val dumpScroll = ScrollView(this).apply {
+            setBackgroundColor(getColor(R.color.surface))
+            addView(dumpView)
+        }
+        content.addView(
+            dumpScroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(140)),
+        )
+
+        debugPanel.addView(
+            ScrollView(this).apply { addView(content) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(240)),
+        )
+        wrapper.addView(debugPanel)
+        return wrapper
+    }
+
+    private fun setDebugExpanded(expanded: Boolean) {
+        debugPanel.visibility = if (expanded) View.VISIBLE else View.GONE
+        debugHeader.text = "${if (expanded) DEBUG_EXPANDED else DEBUG_COLLAPSED}  Debug & Phase 1 Tests"
     }
 
     private fun sectionLabel(label: String): TextView = TextView(this).apply {
         text = label
         setTextColor(getColor(R.color.text_secondary))
-        textSize = 11f
+        textSize = 10f
         letterSpacing = 0.1f
-        setPadding(0, dp(16), 0, dp(8))
+        setPadding(0, dp(10), 0, dp(6))
     }
 
     private fun actionButton(label: String, onClick: () -> Unit): Button =
         Button(this).apply {
             text = label
             isAllCaps = false
-            textSize = 14f
+            textSize = 13f
             setOnClickListener { onClick() }
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = dp(8) }
+            ).apply { bottomMargin = dp(6) }
         }
 
+    /** Appends one labelled bubble ("You · 12:04" / "Maddy · 12:04"). */
+    private fun addBubble(who: String, message: String) {
+        if (!::chatContainer.isInitialized) return
+        val isUser = who == LABEL_YOU
+        val body = message.trim().ifEmpty { "…" }
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = if (isUser) Gravity.END else Gravity.START
+            setPadding(0, dp(3), 0, dp(3))
+        }
+
+        val bubble = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(9), dp(12), dp(10))
+            background = roundedBackground(
+                getColor(if (isUser) R.color.bubble_you else R.color.bubble_maddy),
+            )
+        }
+
+        bubble.addView(TextView(this).apply {
+            text = "$who · ${clock()}"
+            setTextColor(getColor(R.color.text_secondary))
+            textSize = 10f
+            letterSpacing = 0.06f
+        })
+
+        bubble.addView(TextView(this).apply {
+            text = body
+            setTextColor(getColor(R.color.text_primary))
+            textSize = 15f
+            setLineSpacing(0f, 1.15f)
+            setTextIsSelectable(true)
+            maxWidth = resources.displayMetrics.widthPixels - dp(120)
+        })
+
+        row.addView(
+            bubble,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        chatContainer.addView(row)
+        scrollChatToBottom()
+    }
+
+    private fun scrollChatToBottom() {
+        chatScroll.post { chatScroll.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun roundedBackground(color: Int): GradientDrawable = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(14).toFloat()
+    }
+
+    private fun clock(): String =
+        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+
+    // -----------------------------------------------------------------------
+    // Phase 3: Text-to-Speech readout.
+    // -----------------------------------------------------------------------
+
+    private fun initTts() {
+        tts = runCatching { TextToSpeech(this) { status -> onTtsReady(status) } }.getOrNull()
+    }
+
+    private fun onTtsReady(status: Int) {
+        ttsReady = status == TextToSpeech.SUCCESS
+        val engine = tts ?: return
+        if (!ttsReady) {
+            log("Text-to-speech is unavailable; replies stay on screen.")
+            return
+        }
+        val result = runCatching { engine.setLanguage(Locale.getDefault()) }
+            .getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+        if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
+            runCatching { engine.setLanguage(Locale.US) }
+        }
+        if (!voiceReplyOn) runCatching { engine.stop() }
+    }
+
+    /** Speaks [reply] when Voice Reply is ON; silently ignored otherwise. */
+    private fun speak(reply: String) {
+        if (!voiceReplyOn || !ttsReady) return
+        val text = reply.trim()
+        if (text.isEmpty()) return
+        val engine = tts ?: return
+        runCatching {
+            engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, UTTERANCE_ID)
+        }.onFailure { Log.w(TAG, "TTS failed: ${it.message}") }
+    }
+
+    private fun stopSpeaking() {
+        runCatching { tts?.stop() }
+    }
+
+    private fun toggleVoiceReply() {
+        voiceReplyOn = !voiceReplyOn
+        prefs.edit().putBoolean(KEY_VOICE_REPLY, voiceReplyOn).apply()
+        styleVoiceChip()
+        if (voiceReplyOn) {
+            speak("Voice reply on.")
+        } else {
+            stopSpeaking()
+        }
+    }
+
+    private fun styleVoiceChip() {
+        val color = getColor(if (voiceReplyOn) R.color.accent else R.color.text_secondary)
+        voiceChip.text = if (voiceReplyOn) "Voice Reply: ON" else "Voice Reply: OFF"
+        voiceChip.setTextColor(color)
+        voiceChip.background = GradientDrawable().apply {
+            setColor(getColor(R.color.surface))
+            cornerRadius = dp(20).toFloat()
+            setStroke(dp(1), color)
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 3: SpeechRecognizer mic input.
+    // -----------------------------------------------------------------------
+
+    private fun onMicTapped() {
+        // Maddy must never hear its own reply.
+        stopSpeaking()
+        if (listening) {
+            stopListening()
+            return
+        }
+        if (!hasPermission(Manifest.permission.RECORD_AUDIO)) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_AUDIO)
+            log("Allow microphone access, then tap the mic again.")
+            return
+        }
+        startListening()
+    }
+
+    private fun startListening() {
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            log("Speech recognition is not available on this device.")
+            addBubble(LABEL_MADDY, "Voice input is not available here — you can still type.")
+            return
+        }
+        val engine = recognizer ?: createRecognizer()
+        if (engine == null) {
+            log("Speech recognizer could not start.")
+            return
+        }
+
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
+            // Local recognition when the device has the offline model.
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+        }
+
+        val started = runCatching { engine.startListening(intent) }.isSuccess
+        if (!started) {
+            setListening(false)
+            log("Voice input failed to start.")
+            return
+        }
+        setListening(true)
+        main.removeCallbacks(listenTimeout)
+        main.postDelayed(listenTimeout, LISTEN_TIMEOUT_MS)
+        log("Listening…")
+    }
+
+    private fun createRecognizer(): SpeechRecognizer? {
+        val created = runCatching { SpeechRecognizer.createSpeechRecognizer(this) }.getOrNull()
+            ?: return null
+        created.setRecognitionListener(recognitionListener)
+        recognizer = created
+        return created
+    }
+
+    private fun stopListening() {
+        runCatching { recognizer?.cancel() }
+        setListening(false)
+    }
+
+    private fun setListening(active: Boolean) {
+        listening = active
+        if (!active) main.removeCallbacks(listenTimeout)
+        if (!::micButton.isInitialized) return
+        micButton.text = if (active) MIC_LISTENING else MIC_IDLE
+        micButton.setTextColor(getColor(if (active) R.color.accent else R.color.text_primary))
+    }
+
+    /** Resets the mic if the recognizer never reports back. */
+    private val listenTimeout = Runnable {
+        if (listening) {
+            runCatching { recognizer?.cancel() }
+            setListening(false)
+            log("Voice input timed out.")
+        }
+    }
+
+    private val recognitionListener = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) = setListening(true)
+
+        override fun onBeginningOfSpeech() = Unit
+
+        override fun onRmsChanged(rmsdB: Float) = Unit
+
+        override fun onBufferReceived(buffer: ByteArray?) = Unit
+
+        override fun onEndOfSpeech() = setListening(false)
+
+        override fun onError(error: Int) {
+            setListening(false)
+            val reason = speechError(error)
+            log("Voice input: $reason")
+            addBubble(LABEL_MADDY, "I didn't catch that ($reason). Try again or type it.")
+        }
+
+        override fun onPartialResults(partialResults: Bundle?) {
+            val partial = firstResult(partialResults)
+            if (partial.isNotEmpty()) {
+                inputView.setText(partial)
+                inputView.setSelection(inputView.text.length)
+            }
+        }
+
+        override fun onResults(results: Bundle?) {
+            setListening(false)
+            val text = firstResult(results)
+            if (text.isEmpty()) {
+                log("Voice input returned nothing.")
+                return
+            }
+            inputView.setText(text)
+            inputView.setSelection(text.length)
+            runInput(text)
+        }
+
+        override fun onEvent(eventType: Int, params: Bundle?) = Unit
+    }
+
+    private fun firstResult(bundle: Bundle?): String =
+        bundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+            ?.firstOrNull()
+            ?.trim()
+            .orEmpty()
+
+    private fun speechError(error: Int): String = when (error) {
+        SpeechRecognizer.ERROR_AUDIO -> "audio problem"
+        SpeechRecognizer.ERROR_CLIENT -> "stalled"
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "microphone blocked"
+        SpeechRecognizer.ERROR_NETWORK -> "network error"
+        SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "network timeout"
+        SpeechRecognizer.ERROR_NO_MATCH -> "no match"
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "recognizer busy"
+        SpeechRecognizer.ERROR_SERVER -> "service error"
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "no speech"
+        else -> "unknown error"
+    }
+
+    private fun hasPermission(permission: String): Boolean =
+        checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        val granted = grantResults.isNotEmpty() &&
+            grantResults[0] == PackageManager.PERMISSION_GRANTED
+
+        when (requestCode) {
+            REQUEST_AUDIO -> {
+                if (granted) {
+                    startListening()
+                } else {
+                    log("Microphone permission denied.")
+                    addBubble(LABEL_MADDY, "I need microphone access for voice input. The keyboard still works.")
+                }
+            }
+            REQUEST_CONTACTS -> {
+                if (granted) {
+                    log("Contacts access granted.")
+                } else {
+                    log("Contacts permission denied.")
+                    addBubble(LABEL_MADDY, "Contacts access denied — I'll open WhatsApp instead of the chat.")
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Text -> Rust -> device action -> chat + spoken reply.
+    // -----------------------------------------------------------------------
+
+    private fun sendInput() {
+        runInput(inputView.text.toString())
+    }
+
+    /** Single pipeline for typed and dictated input. */
+    private fun runInput(raw: String) {
+        val text = raw.trim()
+        if (text.isEmpty()) return
+        inputView.setText("")
+        addBubble(LABEL_YOU, text)
+
+        worker.execute {
+            val reply = runCatching { parse(MaddyBridge.processInput(text)) }
+                .getOrElse { Reply("chat", "", "", "Native bridge unavailable: ${it.message}") }
+            val outcome = runCatching { dispatch(reply) }
+                .getOrElse { Outcome("action failed: ${it.message}") }
+
+            main.post {
+                val line = reply.reply.ifBlank { "Done." }
+                addBubble(LABEL_MADDY, line)
+                speak(line)
+                outcome.message?.let {
+                    addBubble(LABEL_MADDY, it)
+                    speak(it)
+                }
+                if (outcome.log.isNotEmpty()) log(outcome.log)
+            }
+        }
+    }
+
+    private fun parse(raw: String): Reply {
+        val json = JSONObject(raw.ifBlank { "{}" })
+        return Reply(
+            action = json.optString("action", "chat"),
+            target = json.optString("target"),
+            value = json.optString("value"),
+            reply = json.optString("reply"),
+        )
+    }
+
+    /** Runs [reply] on the worker thread; returns a status line for the log. */
+    private fun dispatch(reply: Reply): Outcome {
+        val service = MaddyAccessibilityService.instance
+        return when (reply.action) {
+            "chat" -> Outcome("")
+            "toggle_wifi" -> Outcome(toggleTile(listOf("Wi-Fi"), service))
+            "toggle_bluetooth" -> Outcome(toggleTile(listOf("Bluetooth"), service))
+            "toggle_data" -> Outcome(toggleTile(listOf("Mobile data", "Mobile Data", "Data"), service))
+            "toggle_torch" -> {
+                val next = when (reply.value) {
+                    "on" -> true
+                    "off" -> false
+                    else -> !torchOn.get()
+                }
+                val ok = actions.setTorch(next)
+                if (ok) torchOn.set(next)
+                Outcome("torch ${if (next) "ON" else "OFF"} -> $ok")
+            }
+            "open_app" -> launchAppByName(reply.target)
+            "whatsapp_send" -> sendWhatsApp(reply.target, reply.value)
+            "press_back" -> Outcome("back -> ${service?.pressBack() ?: false}")
+            "press_home" -> Outcome("home -> ${service?.pressHome() ?: false}")
+            "click_text" -> Outcome("click \"${reply.target}\" -> ${service?.clickByText(reply.target) ?: false}")
+            "dump_screen" -> {
+                if (service == null) {
+                    Outcome(SERVICE_DISABLED)
+                } else {
+                    val json = service.dumpScreen()
+                    main.post {
+                        dumpView.text = json
+                        setDebugExpanded(true)
+                    }
+                    Outcome("dumped ${json.length} chars")
+                }
+            }
+            else -> Outcome("unknown action ${reply.action}")
+        }
+    }
+
+    /** Phase 3: any installed app, by package name or spoken label. */
+    private fun launchAppByName(target: String): Outcome {
+        val result = runCatching { actions.resolveAndLaunch(target) }
+            .getOrElse { return Outcome("launch failed: ${it.message}") }
+
+        return if (result.launched) {
+            Outcome("launch ${result.label ?: target} (${result.packageName}) -> true")
+        } else {
+            Outcome(
+                "launch \"$target\" -> false",
+                "I couldn't find an app named \"$target\".",
+            )
+        }
+    }
+
+    /** Phase 3: contact lookup, WhatsApp intent, then one Send tap. */
+    private fun sendWhatsApp(contact: String, message: String): Outcome {
+        if (message.isBlank()) {
+            return Outcome("whatsapp: empty message", "Tell me what to say to $contact.")
+        }
+        if (contact.isNotBlank() && !actions.hasContactsPermission()) {
+            requestContactsPermissionOnce()
+            val opened = actions.openWhatsApp()
+            return Outcome(
+                "whatsapp: contacts permission needed · opened WhatsApp -> $opened",
+                "I need contacts access to find $contact. Allow it and ask again — WhatsApp is open for now.",
+            )
+        }
+
+        val send = actions.sendWhatsAppMessage(contact, message)
+        if (!send.chatOpened) return Outcome(send.detail)
+
+        val service = MaddyAccessibilityService.instance
+        val tapped = service?.autoClickSendButton() ?: false
+        return Outcome(
+            if (service == null) "${send.detail} · $SERVICE_DISABLED"
+            else "${send.detail} · send -> $tapped",
+        )
+    }
+
+    private fun requestContactsPermissionOnce() {
+        if (askedContacts) return
+        askedContacts = true
+        runOnUiThread {
+            requestPermissions(arrayOf(Manifest.permission.READ_CONTACTS), REQUEST_CONTACTS)
+        }
+    }
+
+    private fun toggleTile(labels: List<String>, service: MaddyAccessibilityService?): String {
+        if (service == null) return SERVICE_DISABLED
+        val result = labels.firstOrNull { service.toggleQuickSettingTile(it) }
+        val report = MaddyAccessibilityService.lastToggleReport
+        runOnUiThread { toggleText.text = "Last toggle · $report" }
+        return if (result != null) {
+            "\"$result\" -> true · $report"
+        } else {
+            "\"${labels.first()}\" -> false · $report"
+        }
+    }
     private fun refreshStatus() {
         val enabled = isServiceEnabled()
         val color = getColor(if (enabled) R.color.accent else R.color.danger)
@@ -292,87 +828,6 @@ class MainActivity : Activity() {
         serverDot.setTextColor(color)
         serverText.setTextColor(color)
         serverText.text = if (online) "llama-server · ONLINE" else "llama-server · OFFLINE"
-    }
-
-    // -----------------------------------------------------------------------
-    // Phase 2: text -> Rust -> device action.
-    // -----------------------------------------------------------------------
-
-    private fun sendInput() {
-        val text = inputView.text.toString().trim()
-        if (text.isEmpty()) return
-        inputView.setText("")
-        replyView.text = "Maddy: …"
-        log("You: $text")
-
-        worker.execute {
-            val reply = runCatching { parse(MaddyBridge.processInput(text)) }
-                .getOrElse { Reply("chat", "", "", "Native bridge unavailable: ${it.message}") }
-            val outcome = runCatching { dispatch(reply) }
-                .getOrElse { "action failed: ${it.message}" }
-
-            main.post {
-                replyView.text = "Maddy: ${reply.reply.ifBlank { "Done." }}"
-                if (outcome.isNotEmpty()) log(outcome)
-            }
-        }
-    }
-
-    private fun parse(raw: String): Reply {
-        val json = JSONObject(raw.ifBlank { "{}" })
-        return Reply(
-            action = json.optString("action", "chat"),
-            target = json.optString("target"),
-            value = json.optString("value"),
-            reply = json.optString("reply"),
-        )
-    }
-
-    /** Runs [reply] on the worker thread; returns a one-line result for the log. */
-    private fun dispatch(reply: Reply): String {
-        val service = MaddyAccessibilityService.instance
-        return when (reply.action) {
-            "chat" -> ""
-            "toggle_wifi" -> toggleTile(listOf("Wi-Fi"), service)
-            "toggle_bluetooth" -> toggleTile(listOf("Bluetooth"), service)
-            "toggle_data" -> toggleTile(listOf("Mobile data", "Mobile Data", "Data"), service)
-            "toggle_torch" -> {
-                val next = when (reply.value) {
-                    "on" -> true
-                    "off" -> false
-                    else -> !torchOn.get()
-                }
-                val ok = actions.setTorch(next)
-                if (ok) torchOn.set(next)
-                "torch ${if (next) "ON" else "OFF"} -> $ok"
-            }
-            "open_app" -> "launch ${reply.target} -> ${actions.launchApp(reply.target)}"
-            "press_back" -> "back -> ${service?.pressBack() ?: false}"
-            "press_home" -> "home -> ${service?.pressHome() ?: false}"
-            "click_text" -> "click \"${reply.target}\" -> ${service?.clickByText(reply.target) ?: false}"
-            "dump_screen" -> {
-                if (service == null) {
-                    SERVICE_DISABLED
-                } else {
-                    val json = service.dumpScreen()
-                    main.post { dumpView.text = json }
-                    "dumped ${json.length} chars"
-                }
-            }
-            else -> "unknown action ${reply.action}"
-        }
-    }
-
-    private fun toggleTile(labels: List<String>, service: MaddyAccessibilityService?): String {
-        if (service == null) return SERVICE_DISABLED
-        val result = labels.firstOrNull { service.toggleQuickSettingTile(it) }
-        val report = MaddyAccessibilityService.lastToggleReport
-        runOnUiThread { toggleText.text = "Last toggle · $report" }
-        return if (result != null) {
-            "\"$result\" -> true · $report"
-        } else {
-            "\"${labels.first()}\" -> false · $report"
-        }
     }
 
     // -----------------------------------------------------------------------
@@ -433,6 +888,24 @@ class MainActivity : Activity() {
     private companion object {
         const val TAG = "MaddyControl"
         const val SERVICE_DISABLED = "Accessibility service is not enabled."
+
+        const val PREFS = "maddy_prefs"
+        const val KEY_VOICE_REPLY = "voice_reply"
+        const val UTTERANCE_ID = "maddy-reply"
+
+        const val REQUEST_AUDIO = 101
+        const val REQUEST_CONTACTS = 102
+
+        const val LABEL_YOU = "You"
+        const val LABEL_MADDY = "Maddy"
+
+        const val MIC_IDLE = "🎤 Talk"
+        const val MIC_LISTENING = "● Listening…"
+
+        const val DEBUG_COLLAPSED = "▸"
+        const val DEBUG_EXPANDED = "▾"
+
+        /** Longest a single dictation may run before the mic resets. */
+        const val LISTEN_TIMEOUT_MS = 15_000L
     }
 }
-

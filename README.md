@@ -2,7 +2,9 @@
 
 Minimal native Android shell for the OPPO K13. Kotlin UI, no AndroidX, no third-party
 libraries, plus a small Rust core (`rust/`) that parses commands and talks to a local
-`llama-server`. Phase 1 proves the accessibility foundation; Phase 2 makes it conversational.
+`llama-server`. Phase 1 proves the accessibility foundation, Phase 2 makes it
+conversational, and Phase 3 adds a chat UI with voice input, spoken replies, any-app
+launching and hands-free WhatsApp messages.
 
 - Package: `com.maddy.control`
 - `compileSdk` / `targetSdk` 35, `minSdk` 26, ABI filter `arm64-v8a`
@@ -108,6 +110,39 @@ Notes:
   adjust `APP_ALIASES` in `rust/src/parser.rs`.
 - `cargo test --manifest-path rust/Cargo.toml` runs the parser and JSON tests on the host.
 
+## Phase 3 — chat, voice, WhatsApp and any app
+
+The dashboard is now a chat: your commands and Maddy's replies are stacked as scrollable
+bubbles (`You · 14:02` / `Maddy · 14:02`), the newest one is scrolled into view, and the
+Phase 1 test buttons live in a collapsible **Debug & Phase 1 Tests** section at the bottom
+(collapsed by default).
+
+| Feature | How it works |
+| --- | --- |
+| Mic / Talk | `SpeechRecognizer` with `EXTRA_PREFER_OFFLINE`; partial results fill the box live, the final result runs the same `MaddyBridge.processInput` pipeline as Send. `RECORD_AUDIO` is requested on the first tap. |
+| Voice Reply chip | Header toggle, default ON, persisted in `SharedPreferences` (`voice_reply`). Every reply — parser or llama-server — is spoken with `QUEUE_FLUSH`; tapping the mic stops playback first so Maddy cannot hear itself. |
+| Any-app launching | `open <anything>` returns `open_app` with the spoken name when no alias exists. `DeviceActions.resolveAndLaunch` tries a package directly, then the alias map (`yt`, `wa`, `cam`, `calc`, …), then an exact and finally a `contains` match over every `CATEGORY_LAUNCHER` activity. Failure answers "I couldn't find an app named …". |
+| WhatsApp | `send whatsapp to Riya saying I'm late`, `message Riya on whatsapp …`, `whatsapp Riya …`. The number comes from `ContactsContract.CommonDataKinds.Phone` (needs `READ_CONTACTS`, requested on demand); the chat opens through `https://api.whatsapp.com/send?phone=…&text=…`, and `autoClickSendButton()` waits ~1 s, verifies WhatsApp is in front with a composer visible, then taps `com.whatsapp:id/send` **once**. |
+
+Phase 3 checks:
+
+| Input | Expected |
+| --- | --- |
+| `open calculator` / `launch tesla` | Any installed app is matched by label. |
+| `open flurble` | Bubble says "I couldn't find an app named "flurble"." |
+| `send whatsapp to mom saying I'm late` | WhatsApp chat opens pre-filled, Send tapped once. |
+| Tap 🎤, say `turn off Bluetooth` | Text appears in the box and the command runs. |
+| Any reply with Voice Reply ON | Reply is read aloud; tapping the mic interrupts it. |
+
+Notes:
+
+- WhatsApp needs the full international number in Contacts. Numbers stored without a country
+  code open the chat but WhatsApp may not deliver; store contacts as `+91…` and similar.
+- `READ_CONTACTS` denial is not fatal: Maddy opens WhatsApp itself and tells you the number
+  could not be resolved.
+- The accessibility service is required for the automatic Send tap. Without it the chat still
+  opens pre-filled, and you press Send yourself.
+
 ## Phase 1 checks
 
 The dashboard shows a live status row (`Accessibility · ENABLED` in green, `DISABLED` in red,
@@ -139,14 +174,17 @@ Things to know:
 - `app/src/main/java/com/maddy/control/MaddyAccessibilityService.kt` — the service; keeps a
   static `instance` for `MainActivity` and future automation, and exposes
   `clickByText`, `tap`, `swipe`, `pressBack`, `pressHome`, `openQuickSettings`,
-  `dumpScreen`, `toggleQuickSettingTile`.
-- `app/src/main/java/com/maddy/control/DeviceActions.kt` — `launchApp`, `setTorch`,
-  `setVolumePercent`, `openSettingsPanel`.
+  `dumpScreen`, `toggleQuickSettingTile`, `autoClickSendButton`.
+- `app/src/main/java/com/maddy/control/DeviceActions.kt` — `launchApp`, `resolveAndLaunch`
+  (any app by spoken name), `openAppByName`, `resolveContactNumber`, `sendWhatsAppMessage`,
+  `openWhatsApp`, `setTorch`, `setVolumePercent`, `openSettingsPanel`.
 - `app/src/main/java/com/maddy/control/MaddyBridge.kt` — JNI declarations for
   `libmaddy_core.so` (`processInput`, `checkServer`).
-- `app/src/main/java/com/maddy/control/MainActivity.kt` — status rows, command box and the
-  Phase 1 test dashboard, built in code with framework widgets only.
-- `rust/src/parser.rs` — deterministic parser, contrastive negation, app aliases, tests.
+- `app/src/main/java/com/maddy/control/MainActivity.kt` — chat history, mic input, TTS
+  readout, the collapsed Phase 1 test section, status rows and health polling, built in code
+  with framework widgets only.
+- `rust/src/parser.rs` — deterministic parser, contrastive negation, app aliases, WhatsApp
+  intents, tests.
 - `rust/src/llm.rs` — loopback HTTP client for llama-server (`ask_llama`,
   `check_llama_health`), TLS disabled.
 - `rust/src/lib.rs` — JNI exports consumed by `MaddyBridge`.

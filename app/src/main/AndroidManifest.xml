@@ -5,6 +5,10 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.FLASHLIGHT" />
 
+    <!-- Phase 3: voice input, spoken replies and contact lookup for WhatsApp. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+
     <!-- Needed to launch arbitrary installed apps by package name. Sideload only. -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
 
