@@ -58,6 +58,7 @@ class MainActivity : Activity() {
     private lateinit var serverText: TextView
     private lateinit var toggleText: TextView
     private lateinit var wakeStatusText: TextView
+    private lateinit var wakeDebugText: TextView
     private lateinit var inputView: EditText
     private lateinit var micButton: Button
     private lateinit var chatScroll: ScrollView
@@ -97,6 +98,14 @@ class MainActivity : Activity() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val status = intent?.getStringExtra(WakeWordService.EXTRA_WAKE_STATUS) ?: return
             showWakeStatus(status, persist = false)
+        }
+    }
+
+    /** Live Vosk diagnostic lines from WakeWordService ("Heard: …", …), shown on the UI thread. */
+    private val wakeDebugReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val text = intent?.getStringExtra(WakeWordService.EXTRA_WAKE_DEBUG_TEXT) ?: return
+            runOnUiThread { showWakeDebug(text) }
         }
     }
 
@@ -145,7 +154,9 @@ class MainActivity : Activity() {
         setContentView(buildDashboard())
         initTts()
         registerWakeStatusReceiver()
+        registerWakeDebugReceiver()
         refreshWakeStatusFromPrefs()
+        refreshWakeDebugFromPrefs()
         addBubble(LABEL_MADDY, "Ready. Tap the mic or type a command.")
 
         // Wake launch arrives here when no live instance exists to take onNewIntent.
@@ -178,6 +189,7 @@ class MainActivity : Activity() {
         resumed = true
         refreshStatus()
         refreshWakeStatusFromPrefs()
+        refreshWakeDebugFromPrefs()
         main.removeCallbacks(statusTick)
         main.post(statusTick)
         startHealthPolling()
@@ -202,6 +214,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         runCatching { unregisterReceiver(wakeStatusReceiver) }
+        runCatching { unregisterReceiver(wakeDebugReceiver) }
         main.removeCallbacks(statusTick)
         main.removeCallbacks(listenTimeout)
         stopListening()
@@ -252,6 +265,15 @@ class MainActivity : Activity() {
             setPadding(0, dp(2), 0, dp(6))
         }
         root.addView(toggleText)
+
+        wakeDebugText = TextView(this).apply {
+            text = "Wake debug: idle"
+            setTextColor(getColor(R.color.text_secondary))
+            typeface = Typeface.MONOSPACE
+            textSize = 11f
+            setPadding(0, dp(2), 0, dp(6))
+        }
+        root.addView(wakeDebugText)
 
         chatContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         chatScroll = ScrollView(this).apply {
@@ -654,6 +676,17 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Shows one live Vosk diagnostic line; callers run on the UI thread. */
+    private fun showWakeDebug(text: String) {
+        if (::wakeDebugText.isInitialized) wakeDebugText.text = text
+    }
+
+    /** Re-reads the last debug line (it outlives this activity). */
+    private fun refreshWakeDebugFromPrefs() {
+        val saved = prefs.getString(WakeWordService.KEY_WAKE_DEBUG_TEXT, null)
+        if (!saved.isNullOrBlank()) showWakeDebug(saved)
+    }
+
     // Flagged overload is API 33+; the legacy branch is API 26–32 (see service).
     @SuppressLint("UnspecifiedRegisterReceiverFlag")
     private fun registerWakeStatusReceiver() {
@@ -663,6 +696,18 @@ class MainActivity : Activity() {
         } else {
             @Suppress("DEPRECATION")
             registerReceiver(wakeStatusReceiver, filter)
+        }
+    }
+
+    // Flagged overload is API 33+; the legacy branch is API 26–32 (see service).
+    @SuppressLint("UnspecifiedRegisterReceiverFlag")
+    private fun registerWakeDebugReceiver() {
+        val filter = IntentFilter(WakeWordService.ACTION_WAKE_DEBUG)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(wakeDebugReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(wakeDebugReceiver, filter)
         }
     }
 

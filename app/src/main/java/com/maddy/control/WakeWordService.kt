@@ -37,8 +37,11 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Offline "Hey Maddy" wake word (Phase 4 backend).
  *
  * Runs as a microphone Foreground Service: the small Vosk model is unpacked from
- * `assets/model-en-us/` and a grammar-restricted recognizer over a 16 kHz
- * [AudioRecord] stream only ever produces the wake phrases or `[unk]`.
+ * `assets/model-en-us/` and an open-vocabulary recognizer over a 16 kHz
+ * [AudioRecord] stream transcribes everything it hears. The grammar was
+ * temporarily removed so a live diagnostic readout (see [publishWakeDebug])
+ * shows what Vosk actually hears on the OPPO K13 — not just the wake phrases
+ * or `[unk]` the grammar used to admit.
  *
  * On a wake phrase the microphone is paused immediately, the phone buzzes once,
  * and [MainActivity] is brought forward with [EXTRA_AUTO_LISTEN]. Listening
@@ -272,6 +275,34 @@ class WakeWordService : Service() {
         }.onFailure { Log.w(TAG, "publishStatus failed: ${it.message}") }
     }
 
+    /**
+     * Temporary diagnostic readout for debugging the wake word on the OPPO K13:
+     * every non-empty heard hypothesis ("Heard: <text>") and the key status
+     * changes ("Model loading...", "Listening (mic active)",
+     * "AudioRecord init FAILED", or the exact unpacking/recording exception
+     * message) are saved to SharedPreferences under [KEY_WAKE_DEBUG_TEXT] and
+     * sent as an [ACTION_WAKE_DEBUG] broadcast (extra key "text") so
+     * MainActivity can show them live. Unlike [publishStatus] identical
+     * consecutive lines are re-sent: the polling audio loop re-reads the same
+     * partial hypothesis on every chunk, and this channel is meant to mirror
+     * every partial/final result Vosk produces.
+     */
+    private fun publishWakeDebug(message: String) {
+        if (message.isBlank()) return
+        Log.d(TAG, message)
+        runCatching {
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .putString(KEY_WAKE_DEBUG_TEXT, message)
+                .apply()
+            val intent = Intent(ACTION_WAKE_DEBUG).apply {
+                setPackage(packageName)
+                putExtra(EXTRA_WAKE_DEBUG_TEXT, message)
+            }
+            sendBroadcast(intent)
+        }.onFailure { Log.w(TAG, "publishWakeDebug failed: ${it.message}") }
+    }
+
     // -----------------------------------------------------------------------
     // Model + recognizer setup (async unpack, recognizer built off-thread).
     // -----------------------------------------------------------------------
@@ -288,6 +319,7 @@ class WakeWordService : Service() {
             modelLoadingStarted = true
         }
         publishStatus("Wake: model loading")
+        publishWakeDebug("Model loading...")
         Log.d(TAG, "Unpacking wake-word model from assets/$ASSET_MODEL_PATH ...")
         try {
             StorageService.unpack(
@@ -317,7 +349,9 @@ class WakeWordService : Service() {
                 return@execute
             }
             val created = try {
-                Recognizer(loaded, SAMPLE_RATE_HZ.toFloat(), GRAMMAR)
+                // Temporarily open-vocabulary (no grammar) so the diagnostic
+                // readout prints everything Vosk hears; see publishWakeDebug.
+                Recognizer(loaded, SAMPLE_RATE_HZ.toFloat())
             } catch (e: Exception) {
                 Log.e(TAG, "Wake-word recognizer failed to start: ${e.message}")
                 runCatching { loaded.close() }
@@ -336,7 +370,7 @@ class WakeWordService : Service() {
                 recognizer = created
                 shouldListen = wantListening
             }
-            Log.d(TAG, "Wake-word recognizer ready; grammar=$GRAMMAR")
+            Log.d(TAG, "Wake-word recognizer ready (open-vocabulary debug)")
             publishStatus("Wake: model loaded")
             if (shouldListen) startAudioLoopThread()
         }
@@ -351,6 +385,8 @@ class WakeWordService : Service() {
             ?: cause?.toString()
             ?: reason
         publishStatus("Wake: failed — $detail")
+        // Exact exception message (when there is one) on the debug readout too.
+        publishWakeDebug(detail)
         Log.e(TAG, "Wake-word service stopping: $reason: $detail")
         stopWakeWord(publishOff = false)
     }
@@ -410,15 +446,23 @@ class WakeWordService : Service() {
             AudioFormat.ENCODING_PCM_16BIT,
         )
         val bufferSize = if (minBuffer > 0) maxOf(minBuffer, SAMPLE_RATE_HZ * 2) else SAMPLE_RATE_HZ * 2
-        val record = AudioRecord(
-            MediaRecorder.AudioSource.MIC,
-            SAMPLE_RATE_HZ,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            bufferSize,
-        )
+        val record = try {
+            AudioRecord(
+                MediaRecorder.AudioSource.MIC,
+                SAMPLE_RATE_HZ,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                bufferSize,
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "AudioRecord init failed: ${e.message}")
+            publishWakeDebug("AudioRecord init FAILED")
+            failAndStop("AudioRecord init failed", e)
+            return null
+        }
         if (record.state != AudioRecord.STATE_INITIALIZED) {
             Log.e(TAG, "AudioRecord failed to initialise (state=${record.state}).")
+            publishWakeDebug("AudioRecord init FAILED")
             runCatching { record.release() }
             failAndStop("AudioRecord not initialized (state=${record.state})")
             return null
@@ -464,6 +508,7 @@ class WakeWordService : Service() {
                     // left STATE_INITIALIZED since it was created.
                     if (record.state != AudioRecord.STATE_INITIALIZED) {
                         publishStatus("Wake: AudioRecord not initialized (state=${record.state})")
+                        publishWakeDebug("AudioRecord init FAILED")
                         failAndStop("AudioRecord not initialized (state=${record.state})")
                         break
                     }
@@ -475,6 +520,7 @@ class WakeWordService : Service() {
                         synchronized(stateLock) { wantListening = false }
                     } else {
                         publishStatus("Wake: listening")
+                        publishWakeDebug("Listening (mic active)")
                         acquireWakeLock()
                         while (!stopped && wantListening) {
                             val read = try {
@@ -482,6 +528,7 @@ class WakeWordService : Service() {
                             } catch (e: Exception) {
                                 Log.w(TAG, "AudioRecord.read failed: ${e.message}")
                                 publishStatus("Wake: audio read failed — ${e.message ?: e.toString()}")
+                                publishWakeDebug(e.message?.takeIf { it.isNotBlank() } ?: e.toString())
                                 sessionFailed = true
                                 break
                             }
@@ -499,8 +546,9 @@ class WakeWordService : Service() {
                             // Partial results make the wake word respond without
                             // waiting for an end-of-speech endpoint. Both partial
                             // and final text are surfaced so a miss (e.g. the
-                            // model hearing "[unk]" for "Hey Maddy") is visible.
-                            val partial = extractText(rec.partialResult, "partial")
+                            // model hearing "[unk]" for "Hey Maddy") is visible,
+                            // and mirrored to the live debug readout.
+                            val partial = onPartialResult(rec.partialResult)
                             if (partial.isNotEmpty()) {
                                 publishStatus("Wake: heard '$partial' (partial)")
                             }
@@ -510,7 +558,7 @@ class WakeWordService : Service() {
                             }
 
                             if (endOfSpeech) {
-                                val finalText = extractText(rec.getResult(), "text")
+                                val finalText = onResult(rec.getResult())
                                 if (finalText.isNotEmpty()) {
                                     publishStatus("Wake: heard '$finalText'")
                                 }
@@ -520,9 +568,9 @@ class WakeWordService : Service() {
                                     break
                                 }
                             }
-                            // Everything else (including "[unk]") is ignored:
-                            // the grammar admits nothing else, and we dispose
-                            // of it by simply listening on.
+                            // Everything else is ignored as a wake trigger
+                            // (it still shows on the debug readout) and we
+                            // dispose of it by simply listening on.
                         }
                     }
                 } catch (e: SecurityException) {
@@ -532,6 +580,7 @@ class WakeWordService : Service() {
                 } catch (e: IllegalStateException) {
                     Log.w(TAG, "AudioRecord state error: ${e.message}")
                     publishStatus("Wake: audio error — ${e.message ?: e.toString()}")
+                    publishWakeDebug(e.message?.takeIf { it.isNotBlank() } ?: e.toString())
                     synchronized(stateLock) { wantListening = false }
                 } finally {
                     releaseWakeLock()
@@ -569,6 +618,24 @@ class WakeWordService : Service() {
 
     private fun normalizeHeard(text: String): String =
         text.trim().lowercase(Locale.ROOT).trim { it in ".,!?\"'" }
+
+    /**
+     * Vosk hypothesis callbacks for the polling audio loop (this service feeds
+     * the recognizer manually, so there is no listener): every non-empty
+     * `"partial"` / `"text"` is mirrored to the debug readout as
+     * "Heard: <text>" and returned for the wake-phrase check.
+     */
+    private fun onPartialResult(hypothesis: String?): String {
+        val text = extractText(hypothesis, "partial")
+        if (text.isNotEmpty()) publishWakeDebug("Heard: $text")
+        return text
+    }
+
+    private fun onResult(hypothesis: String?): String {
+        val text = extractText(hypothesis, "text")
+        if (text.isNotEmpty()) publishWakeDebug("Heard: $text")
+        return text
+    }
 
     private fun extractText(json: String?, field: String): String =
         runCatching {
@@ -647,6 +714,15 @@ class WakeWordService : Service() {
         const val PREFS_NAME = "maddy_prefs"
         const val KEY_WAKE_STATUS = "wake_status"
 
+        /** Broadcast carrying the latest live Vosk diagnostic line (temporary debug). */
+        const val ACTION_WAKE_DEBUG = "com.maddy.control.ACTION_WAKE_DEBUG"
+
+        /** Extra key for the debug line; the literal key is "text". */
+        const val EXTRA_WAKE_DEBUG_TEXT = "text"
+
+        /** SharedPreferences key carrying the same debug line across activity restarts. */
+        const val KEY_WAKE_DEBUG_TEXT = "wake_debug_text"
+
         private const val CHANNEL_ID = "maddy_wake_word"
         private const val NOTIFICATION_ID = 1001
         private const val REQUEST_STOP = 2001
@@ -661,16 +737,13 @@ class WakeWordService : Service() {
         private const val THREAD_NAME = "MaddyWakeWord"
 
         /**
-         * Grammar-restricted recognizer. "maddy"/"maddie" are proper names that
-         * are out of vocabulary for vosk-model-small-en-us-0.15, so in-vocabulary
-         * neighbours a user saying "Hey Maddy" actually decodes to (mary,
-         * matthew, buddy, daddy, lady, …) are included as fallbacks; any of
-         * them counts as a wake. "[unk]" absorbs everything else.
+         * Phrases matched against the (now open-vocabulary) heard text.
+         * "maddy"/"maddie" are proper names that are out of vocabulary for
+         * vosk-model-small-en-us-0.15, so in-vocabulary neighbours a user
+         * saying "Hey Maddy" actually decodes to (mary, matthew, buddy,
+         * daddy, lady, …) are included as fallbacks; any of them counts as
+         * a wake. The debug readout shows which one Vosk really produces.
          */
-        private const val GRAMMAR =
-            "[\"hey maddy\", \"hey maddie\", \"hey madi\", \"hey mary\", \"hey matthew\", " +
-                "\"hey buddy\", \"hey daddy\", \"hey lady\", \"maddie\", \"maddy\", \"[unk]\"]"
-
         private val WAKE_PHRASES = setOf(
             "hey maddy", "hey maddie", "hey madi", "hey mary", "hey matthew",
             "hey buddy", "hey daddy", "hey lady", "maddie", "maddy",
