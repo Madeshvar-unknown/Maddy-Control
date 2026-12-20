@@ -1,5 +1,8 @@
 package com.maddy.control
 
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtSession
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Notification
@@ -24,30 +27,29 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.util.Log
-import org.json.JSONObject
-import org.vosk.Model
-import org.vosk.Recognizer
-import org.vosk.android.StorageService
-import java.io.IOException
+import java.nio.FloatBuffer
+import java.util.Collections
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Offline "Hey Maddy" wake word (Phase 4 backend).
+ * Offline "Hey Maddy" wake word (openWakeWord ONNX pipeline).
  *
- * Runs as a microphone Foreground Service: the small Vosk model is unpacked from
- * `assets/model-en-us/` and an open-vocabulary recognizer over a 16 kHz
- * [AudioRecord] stream transcribes everything it hears. The grammar was
- * temporarily removed so a live diagnostic readout (see [publishWakeDebug])
- * shows what Vosk actually hears on the OPPO K13 — not just the wake phrases
- * or `[unk]` the grammar used to admit.
+ * Runs as a microphone Foreground Service: the openWakeWord backbone models
+ * (`assets/melspectrogram.onnx`, `assets/embedding_model.onnx`) and the
+ * `assets/hey_maddy.onnx` classifier are run through ONNX Runtime. Audio is
+ * captured as 16 kHz mono 16-bit PCM in 1280-sample (80 ms) chunks, converted
+ * into 8 mel frames per chunk (10 ms hop), embedded from the rolling 76-frame
+ * mel window, and scored by the classifier over the last 16 embeddings
+ * (1.28 s). The live score is published on the debug channel ("Wake score:
+ * 0.12") so the threshold can be tuned on the OPPO K13.
  *
- * On a wake phrase the microphone is paused immediately, the phone buzzes once,
- * and [MainActivity] is brought forward with [EXTRA_AUTO_LISTEN]. Listening
- * stays paused until something resumes it: an [ACTION_RESUME_WAKE_WORD]
- * broadcast (or service-intent action), which the next phase wires up after
- * the voice command completes.
+ * When the score crosses [WAKE_THRESHOLD] the microphone is paused
+ * immediately, the phone buzzes once (~60 ms), and [MainActivity] is brought
+ * forward with [EXTRA_AUTO_LISTEN]. Listening stays paused until something
+ * resumes it: an [ACTION_RESUME_WAKE_WORD] broadcast (or service-intent
+ * action).
  */
 class WakeWordService : Service() {
 
@@ -57,8 +59,9 @@ class WakeWordService : Service() {
     @Volatile private var stopped = false
     @Volatile private var wantListening = false
     @Volatile private var modelLoadingStarted = false
-    @Volatile private var model: Model? = null
-    @Volatile private var recognizer: Recognizer? = null
+    @Volatile private var melSession: OrtSession? = null
+    @Volatile private var embeddingSession: OrtSession? = null
+    @Volatile private var wakeSession: OrtSession? = null
     @Volatile private var audioRecord: AudioRecord? = null
     @Volatile private var audioThread: Thread? = null
 
@@ -125,8 +128,8 @@ class WakeWordService : Service() {
         releaseWakeLock()
         runCatching { unregisterReceiver(resumeReceiver) }
 
-        // Let the audio thread leave its loop before the native recognizer is
-        // closed underneath it (it was signalled above and its read unblocked).
+        // Let the audio thread leave its loop before the native ONNX sessions
+        // are closed underneath it (it was signalled above and its read unblocked).
         val thread = synchronized(stateLock) { audioThread }
         if (thread != null && thread !== Thread.currentThread()) {
             runCatching { thread.join(2_000L) }
@@ -134,11 +137,13 @@ class WakeWordService : Service() {
 
         if (cleanedUp.compareAndSet(false, true)) {
             synchronized(stateLock) {
-                runCatching { recognizer?.close() }
-                runCatching { model?.close() }
+                runCatching { melSession?.close() }
+                runCatching { embeddingSession?.close() }
+                runCatching { wakeSession?.close() }
                 runCatching { audioRecord?.release() }
-                recognizer = null
-                model = null
+                melSession = null
+                embeddingSession = null
+                wakeSession = null
                 audioRecord = null
             }
         }
@@ -254,7 +259,7 @@ class WakeWordService : Service() {
 
     /**
      * Publishes one human-readable status line ("Wake: listening", the exact
-     * failure message, what Vosk heard, …) to SharedPreferences — read by
+     * failure message, …) to SharedPreferences — read by
      * MainActivity on create/resume — and as a package-scoped broadcast for
      * the live UI. Identical consecutive statuses are sent only once.
      */
@@ -277,15 +282,13 @@ class WakeWordService : Service() {
 
     /**
      * Temporary diagnostic readout for debugging the wake word on the OPPO K13:
-     * every non-empty heard hypothesis ("Heard: <text>") and the key status
-     * changes ("Model loading...", "Listening (mic active)",
-     * "AudioRecord init FAILED", or the exact unpacking/recording exception
-     * message) are saved to SharedPreferences under [KEY_WAKE_DEBUG_TEXT] and
-     * sent as an [ACTION_WAKE_DEBUG] broadcast (extra key "text") so
-     * MainActivity can show them live. Unlike [publishStatus] identical
-     * consecutive lines are re-sent: the polling audio loop re-reads the same
-     * partial hypothesis on every chunk, and this channel is meant to mirror
-     * every partial/final result Vosk produces.
+     * the live confidence ("Wake score: 0.12") and the key status changes
+     * ("Model loading...", "Listening (mic active)", "AudioRecord init FAILED",
+     * or the exact loading/recording exception message) are saved to
+     * SharedPreferences under [KEY_WAKE_DEBUG_TEXT] and sent as an
+     * [ACTION_WAKE_DEBUG] broadcast (extra key "text") so MainActivity can
+     * show them live. Unlike [publishStatus] identical consecutive lines are
+     * re-sent: this channel is meant to mirror every chunk's score.
      */
     private fun publishWakeDebug(message: String) {
         if (message.isBlank()) return
@@ -304,76 +307,75 @@ class WakeWordService : Service() {
     }
 
     // -----------------------------------------------------------------------
-    // Model + recognizer setup (async unpack, recognizer built off-thread).
+    // Model setup (ONNX Runtime sessions loaded off the audio thread).
     // -----------------------------------------------------------------------
 
     private fun ensureListening() {
         if (stopped) return
         synchronized(stateLock) { wantListening = true }
-        if (recognizer != null) {
+        if (hasSessions()) {
             startAudioLoopThread()
             return
         }
         synchronized(stateLock) {
-            if (modelLoadingStarted || recognizer != null) return
+            if (modelLoadingStarted || hasSessions()) return
             modelLoadingStarted = true
         }
         publishStatus("Wake: model loading")
         publishWakeDebug("Model loading...")
-        Log.d(TAG, "Unpacking wake-word model from assets/$ASSET_MODEL_PATH ...")
-        try {
-            StorageService.unpack(
-                this,
-                ASSET_MODEL_PATH,
-                MODEL_TARGET_DIR,
-                object : StorageService.Callback<Model> {
-                    override fun onComplete(loaded: Model) = onModelLoaded(loaded)
-                },
-                object : StorageService.Callback<IOException> {
-                    override fun onComplete(error: IOException) {
-                        Log.e(TAG, "Wake-word model unpack failed: ${error.message}")
-                        failAndStop("model unpack failed", error)
-                    }
-                },
-            )
-        } catch (e: Exception) {
-            Log.e(TAG, "Wake-word model unpack failed: ${e.message}")
-            failAndStop("model unpack failed", e)
-        }
+        Log.d(TAG, "Loading openWakeWord models from assets/ ...")
+        initExecutor.execute { loadModels() }
     }
 
-    private fun onModelLoaded(loaded: Model) {
-        initExecutor.execute {
-            if (stopped) {
-                runCatching { loaded.close() }
-                return@execute
-            }
-            val created = try {
-                // Temporarily open-vocabulary (no grammar) so the diagnostic
-                // readout prints everything Vosk hears; see publishWakeDebug.
-                Recognizer(loaded, SAMPLE_RATE_HZ.toFloat())
-            } catch (e: Exception) {
-                Log.e(TAG, "Wake-word recognizer failed to start: ${e.message}")
-                runCatching { loaded.close() }
-                failAndStop("recognizer start failed", e)
-                return@execute
-            }
+    private fun hasSessions(): Boolean =
+        melSession != null && embeddingSession != null && wakeSession != null
 
-            val shouldListen: Boolean
-            synchronized(stateLock) {
-                if (stopped) {
-                    runCatching { created.close() }
-                    runCatching { loaded.close() }
-                    return@execute
-                }
-                model = loaded
-                recognizer = created
-                shouldListen = wantListening
+    private fun loadModels() {
+        if (stopped) return
+        val created = mutableListOf<OrtSession>()
+        val loaded: List<OrtSession> = try {
+            val env = OrtEnvironment.getEnvironment()
+            val options = OrtSession.SessionOptions()
+            try {
+                options.setIntraOpNumThreads(1)
+                options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                val mel = createSession(env, options, ASSET_MEL_MODEL).also { created += it }
+                val embedding = createSession(env, options, ASSET_EMBEDDING_MODEL).also { created += it }
+                val wake = createSession(env, options, ASSET_WAKE_MODEL).also { created += it }
+                listOf(mel, embedding, wake)
+            } finally {
+                runCatching { options.close() }
             }
-            Log.d(TAG, "Wake-word recognizer ready (open-vocabulary debug)")
-            publishStatus("Wake: model loaded")
-            if (shouldListen) startAudioLoopThread()
+        } catch (e: Exception) {
+            created.forEach { runCatching { it.close() } }
+            Log.e(TAG, "Wake-word model load failed: ${e.message}")
+            failAndStop("model load failed", e)
+            return
         }
+
+        val shouldListen: Boolean
+        synchronized(stateLock) {
+            if (stopped || cleanedUp.get()) {
+                loaded.forEach { runCatching { it.close() } }
+                return
+            }
+            melSession = loaded[0]
+            embeddingSession = loaded[1]
+            wakeSession = loaded[2]
+            shouldListen = wantListening
+        }
+        Log.d(TAG, "Wake-word ONNX models ready")
+        publishStatus("Wake: model loaded")
+        if (shouldListen) startAudioLoopThread()
+    }
+
+    private fun createSession(
+        env: OrtEnvironment,
+        options: OrtSession.SessionOptions,
+        assetName: String,
+    ): OrtSession {
+        val bytes = assets.open(assetName).use { it.readBytes() }
+        return env.createSession(bytes, options)
     }
 
     /**
@@ -419,12 +421,12 @@ class WakeWordService : Service() {
 
     // -----------------------------------------------------------------------
     // Audio loop: one persistent thread that records while [wantListening],
-    // pauses the [AudioRecord] on a wake phrase, and waits to be resumed.
+    // pauses the [AudioRecord] on a wake detection, and waits to be resumed.
     // -----------------------------------------------------------------------
 
     private fun startAudioLoopThread() {
         synchronized(stateLock) {
-            if (stopped || recognizer == null) return
+            if (stopped || !hasSessions()) return
             if (audioThread?.isAlive == true) return
             val thread = Thread({ audioLoop() }, THREAD_NAME)
             audioThread = thread
@@ -438,14 +440,18 @@ class WakeWordService : Service() {
             failAndStop("RECORD_AUDIO not granted")
             return null
         }
-        // Vosk small models are trained on 16 kHz mono 16-bit PCM; anything else
-        // silently degrades recognition, so the format is pinned explicitly.
+        // openWakeWord models are trained on 16 kHz mono 16-bit PCM; anything
+        // else silently degrades detection, so the format is pinned explicitly.
         val minBuffer = AudioRecord.getMinBufferSize(
             SAMPLE_RATE_HZ,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
         )
-        val bufferSize = if (minBuffer > 0) maxOf(minBuffer, SAMPLE_RATE_HZ * 2) else SAMPLE_RATE_HZ * 2
+        val bufferSize = if (minBuffer > 0) {
+            maxOf(minBuffer, CHUNK_SAMPLES * 2 * 2)
+        } else {
+            CHUNK_SAMPLES * 2 * 2
+        }
         val record = try {
             AudioRecord(
                 MediaRecorder.AudioSource.MIC,
@@ -475,18 +481,17 @@ class WakeWordService : Service() {
     }
 
     private fun audioLoop() {
-        val rec = recognizer
-        if (rec == null) {
-            clearAudioThread()
-            return
-        }
         val record = audioRecord ?: createAudioRecord()
         if (record == null) {
             clearAudioThread()
             return
         }
 
-        val buffer = ByteArray(READ_BUFFER_SIZE)
+        val chunk = ShortArray(CHUNK_SAMPLES)
+        val melInput = FloatArray(MEL_INPUT_SAMPLES)
+        val overlap = FloatArray(RAW_OVERLAP_SAMPLES)
+        val melBuffer = FloatArray(MEL_BUFFER_FRAMES * MEL_BINS)
+        val embeddingBuffer = FloatArray(EMBEDDING_BUFFER_FRAMES * EMBEDDING_SIZE)
         try {
             while (!stopped) {
                 synchronized(stateLock) {
@@ -500,7 +505,6 @@ class WakeWordService : Service() {
                 }
                 if (stopped) break
 
-                runCatching { rec.reset() }
                 var recording = false
                 var sessionFailed = false
                 try {
@@ -522,55 +526,124 @@ class WakeWordService : Service() {
                         publishStatus("Wake: listening")
                         publishWakeDebug("Listening (mic active)")
                         acquireWakeLock()
+
+                        // Fresh session: discard any pre-pause audio / scores.
+                        java.util.Arrays.fill(overlap, 0f)
+                        java.util.Arrays.fill(melBuffer, 0f)
+                        java.util.Arrays.fill(embeddingBuffer, 0f)
+
                         while (!stopped && wantListening) {
-                            val read = try {
-                                record.read(buffer, 0, buffer.size)
-                            } catch (e: Exception) {
-                                Log.w(TAG, "AudioRecord.read failed: ${e.message}")
-                                publishStatus("Wake: audio read failed — ${e.message ?: e.toString()}")
-                                publishWakeDebug(e.message?.takeIf { it.isNotBlank() } ?: e.toString())
-                                sessionFailed = true
-                                break
-                            }
-                            if (read <= 0) {
+                            var filled = 0
+                            var readFailed = false
+                            while (filled < CHUNK_SAMPLES && !stopped && wantListening) {
+                                val read = try {
+                                    record.read(chunk, filled, CHUNK_SAMPLES - filled)
+                                } catch (e: Exception) {
+                                    Log.w(TAG, "AudioRecord.read failed: ${e.message}")
+                                    publishStatus("Wake: audio read failed — ${e.message ?: e.toString()}")
+                                    publishWakeDebug(e.message?.takeIf { it.isNotBlank() } ?: e.toString())
+                                    sessionFailed = true
+                                    readFailed = true
+                                    break
+                                }
                                 if (read < 0) {
                                     publishStatus("Wake: audio read error ($read)")
                                     sessionFailed = true
+                                    readFailed = true
                                     break
                                 }
-                                continue
+                                if (read == 0) continue
+                                filled += read
                             }
+                            if (readFailed) break
+                            if (stopped || !wantListening) break
+                            if (filled < CHUNK_SAMPLES) continue
 
-                            val endOfSpeech = rec.acceptWaveForm(buffer, read)
-
-                            // Partial results make the wake word respond without
-                            // waiting for an end-of-speech endpoint. Both partial
-                            // and final text are surfaced so a miss (e.g. the
-                            // model hearing "[unk]" for "Hey Maddy") is visible,
-                            // and mirrored to the live debug readout.
-                            val partial = onPartialResult(rec.partialResult)
-                            if (partial.isNotEmpty()) {
-                                publishStatus("Wake: heard '$partial' (partial)")
+                            // 352 samples of lookback + 1280 new samples (1632)
+                            // gives exactly 8 STFT frames at a 160-sample hop.
+                            System.arraycopy(overlap, 0, melInput, 0, RAW_OVERLAP_SAMPLES)
+                            for (i in 0 until CHUNK_SAMPLES) {
+                                melInput[RAW_OVERLAP_SAMPLES + i] = chunk[i].toFloat()
                             }
-                            if (isWakePhrase(partial)) {
-                                onWakePhrase(record, partial)
+                            System.arraycopy(
+                                melInput,
+                                MEL_INPUT_SAMPLES - RAW_OVERLAP_SAMPLES,
+                                overlap,
+                                0,
+                                RAW_OVERLAP_SAMPLES,
+                            )
+
+                            val melFrames = try {
+                                runMel(melInput)
+                            } catch (e: Exception) {
+                                Log.e(TAG, "Mel inference failed: ${e.message}")
+                                failAndStop("wake inference failed", e)
+                                sessionFailed = true
                                 break
                             }
-
-                            if (endOfSpeech) {
-                                val finalText = onResult(rec.getResult())
-                                if (finalText.isNotEmpty()) {
-                                    publishStatus("Wake: heard '$finalText'")
-                                }
-                                runCatching { rec.reset() }
-                                if (isWakePhrase(finalText)) {
-                                    onWakePhrase(record, finalText)
-                                    break
-                                }
+                            val melFrameCount = melFrames.size / MEL_BINS
+                            if (melFrameCount <= 0) {
+                                publishWakeDebug("Unexpected mel output size ${melFrames.size}")
+                                sessionFailed = true
+                                break
                             }
-                            // Everything else is ignored as a wake trigger
-                            // (it still shows on the debug readout) and we
-                            // dispose of it by simply listening on.
+                            val keepFrames = minOf(melFrameCount, MEL_BUFFER_FRAMES)
+                            System.arraycopy(
+                                melBuffer,
+                                keepFrames * MEL_BINS,
+                                melBuffer,
+                                0,
+                                (MEL_BUFFER_FRAMES - keepFrames) * MEL_BINS,
+                            )
+                            System.arraycopy(
+                                melFrames,
+                                (melFrameCount - keepFrames) * MEL_BINS,
+                                melBuffer,
+                                (MEL_BUFFER_FRAMES - keepFrames) * MEL_BINS,
+                                keepFrames * MEL_BINS,
+                            )
+
+                            val embedding = try {
+                                runEmbedding(melBuffer)
+                            } catch (e: Exception) {
+                                Log.e(TAG, "Embedding inference failed: ${e.message}")
+                                failAndStop("wake inference failed", e)
+                                sessionFailed = true
+                                break
+                            }
+                            if (embedding.size != EMBEDDING_SIZE) {
+                                publishWakeDebug("Unexpected embedding output size ${embedding.size}")
+                                sessionFailed = true
+                                break
+                            }
+                            System.arraycopy(
+                                embeddingBuffer,
+                                EMBEDDING_SIZE,
+                                embeddingBuffer,
+                                0,
+                                (EMBEDDING_BUFFER_FRAMES - 1) * EMBEDDING_SIZE,
+                            )
+                            System.arraycopy(
+                                embedding,
+                                0,
+                                embeddingBuffer,
+                                (EMBEDDING_BUFFER_FRAMES - 1) * EMBEDDING_SIZE,
+                                EMBEDDING_SIZE,
+                            )
+
+                            val score = try {
+                                runWake(embeddingBuffer)
+                            } catch (e: Exception) {
+                                Log.e(TAG, "Wake classifier inference failed: ${e.message}")
+                                failAndStop("wake inference failed", e)
+                                sessionFailed = true
+                                break
+                            }
+                            publishWakeDebug(String.format(Locale.US, "Wake score: %.2f", score))
+                            if (score >= WAKE_THRESHOLD) {
+                                onWakeDetected(record, score)
+                                break
+                            }
                         }
                     }
                 } catch (e: SecurityException) {
@@ -614,46 +687,77 @@ class WakeWordService : Service() {
         }
     }
 
-    private fun isWakePhrase(text: String): Boolean = normalizeHeard(text) in WAKE_PHRASES
+    // -----------------------------------------------------------------------
+    // openWakeWord ONNX inference: mel -> embedding -> wake classifier.
+    // -----------------------------------------------------------------------
 
-    private fun normalizeHeard(text: String): String =
-        text.trim().lowercase(Locale.ROOT).trim { it in ".,!?\"'" }
-
-    /**
-     * Vosk hypothesis callbacks for the polling audio loop (this service feeds
-     * the recognizer manually, so there is no listener): every non-empty
-     * `"partial"` / `"text"` is mirrored to the debug readout as
-     * "Heard: <text>" and returned for the wake-phrase check.
-     */
-    private fun onPartialResult(hypothesis: String?): String {
-        val text = extractText(hypothesis, "partial")
-        if (text.isNotEmpty()) publishWakeDebug("Heard: $text")
-        return text
+    private fun runMel(input: FloatArray): FloatArray {
+        val session = melSession ?: throw IllegalStateException("melspectrogram model not loaded")
+        return runModel(session, input, longArrayOf(1L, input.size.toLong()))
     }
 
-    private fun onResult(hypothesis: String?): String {
-        val text = extractText(hypothesis, "text")
-        if (text.isNotEmpty()) publishWakeDebug("Heard: $text")
-        return text
+    private fun runEmbedding(melBuffer: FloatArray): FloatArray {
+        val session = embeddingSession ?: throw IllegalStateException("embedding model not loaded")
+        return runModel(
+            session,
+            melBuffer,
+            longArrayOf(1L, MEL_BUFFER_FRAMES.toLong(), MEL_BINS.toLong(), 1L),
+        )
     }
 
-    private fun extractText(json: String?, field: String): String =
-        runCatching {
-            if (json.isNullOrBlank()) "" else JSONObject(json).optString(field, "")
-        }.getOrDefault("").trim().lowercase(Locale.ROOT)
+    private fun runWake(embeddingBuffer: FloatArray): Float {
+        val session = wakeSession ?: throw IllegalStateException("wake model not loaded")
+        val output = runModel(
+            session,
+            embeddingBuffer,
+            longArrayOf(1L, EMBEDDING_BUFFER_FRAMES.toLong(), EMBEDDING_SIZE.toLong()),
+        )
+        if (output.isEmpty()) throw IllegalStateException("wake model returned no score")
+        return output[0]
+    }
+
+    private fun runModel(session: OrtSession, input: FloatArray, shape: LongArray): FloatArray {
+        val env = OrtEnvironment.getEnvironment()
+        val inputName = session.inputNames.firstOrNull()
+            ?: throw IllegalStateException("model has no input")
+        var tensor: OnnxTensor? = null
+        var result: OrtSession.Result? = null
+        try {
+            tensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(input), shape)
+            result = session.run(Collections.singletonMap(inputName, tensor))
+            val outputValue = result.get(0) as? OnnxTensor
+                ?: throw IllegalStateException("model returned no output tensor")
+            val flat = ArrayList<Float>(input.size.coerceAtLeast(1))
+            flattenFloats(outputValue.value, flat)
+            return flat.toFloatArray()
+        } finally {
+            runCatching { result?.close() }
+            runCatching { tensor?.close() }
+        }
+    }
+
+    private fun flattenFloats(value: Any?, out: MutableList<Float>) {
+        when (value) {
+            is Float -> out.add(value)
+            is FloatArray -> for (v in value) out.add(v)
+            is Array<*> -> for (item in value) flattenFloats(item, out)
+            is FloatBuffer -> while (value.hasRemaining()) out.add(value.get())
+        }
+    }
 
     /**
-     * Wake phrase heard. Runs on the audio thread, in spec order: stop the
-     * [AudioRecord] first (pause listening immediately), buzz, then launch
-     * [MainActivity] asking it to auto-start dictation.
+     * Wake word detected. Runs on the audio thread, in spec order: pause the
+     * [AudioRecord] first (stop listening immediately), buzz ~60 ms, then
+     * launch [MainActivity] asking it to auto-start dictation with
+     * [EXTRA_AUTO_LISTEN].
      */
-    private fun onWakePhrase(record: AudioRecord, phrase: String) {
+    private fun onWakeDetected(record: AudioRecord, score: Float) {
         synchronized(stateLock) {
             if (!wantListening) return
             wantListening = false
         }
-        Log.d(TAG, "Wake phrase detected: \"$phrase\"")
-        publishStatus("Wake: heard '$phrase'")
+        Log.d(TAG, "Wake word detected (score=$score)")
+        publishStatus(String.format(Locale.US, "Wake: detected (score=%.2f)", score))
 
         runCatching { record.stop() }
         vibrateBriefly()
@@ -714,7 +818,7 @@ class WakeWordService : Service() {
         const val PREFS_NAME = "maddy_prefs"
         const val KEY_WAKE_STATUS = "wake_status"
 
-        /** Broadcast carrying the latest live Vosk diagnostic line (temporary debug). */
+        /** Broadcast carrying the latest live wake-word diagnostic line (temporary debug). */
         const val ACTION_WAKE_DEBUG = "com.maddy.control.ACTION_WAKE_DEBUG"
 
         /** Extra key for the debug line; the literal key is "text". */
@@ -728,25 +832,32 @@ class WakeWordService : Service() {
         private const val REQUEST_STOP = 2001
         private const val REQUEST_OPEN = 2002
 
-        private const val ASSET_MODEL_PATH = "model-en-us"
-        private const val MODEL_TARGET_DIR = "model"
+        private const val ASSET_MEL_MODEL = "melspectrogram.onnx"
+        private const val ASSET_EMBEDDING_MODEL = "embedding_model.onnx"
+        private const val ASSET_WAKE_MODEL = "hey_maddy.onnx"
 
         private const val SAMPLE_RATE_HZ = 16000
-        private const val READ_BUFFER_SIZE = 8192
+        private const val CHUNK_SAMPLES = 1280 // 80 ms at 16 kHz
         private const val WAKE_VIBRATION_MS = 60L
         private const val THREAD_NAME = "MaddyWakeWord"
 
+        /** Trigger threshold for the hey_maddy classifier; tune on the OPPO K13. */
+        private const val WAKE_THRESHOLD = 0.5f
+
         /**
-         * Phrases matched against the (now open-vocabulary) heard text.
-         * "maddy"/"maddie" are proper names that are out of vocabulary for
-         * vosk-model-small-en-us-0.15, so in-vocabulary neighbours a user
-         * saying "Hey Maddy" actually decodes to (mary, matthew, buddy,
-         * daddy, lady, …) are included as fallbacks; any of them counts as
-         * a wake. The debug readout shows which one Vosk really produces.
+         * openWakeWord pipeline geometry:
+         * - STFT window 512, hop 160 => 352 samples of lookback + 1280 new
+         *   samples yields exactly 8 new mel frames per 80 ms chunk.
+         * - melspectrogram model outputs 32 mel bins per frame.
+         * - embedding model consumes the last 76 mel frames (760 ms) and
+         *   outputs a 96-float embedding.
+         * - hey_maddy classifier consumes the last 16 embeddings (1.28 s).
          */
-        private val WAKE_PHRASES = setOf(
-            "hey maddy", "hey maddie", "hey madi", "hey mary", "hey matthew",
-            "hey buddy", "hey daddy", "hey lady", "maddie", "maddy",
-        )
+        private const val MEL_BINS = 32
+        private const val MEL_BUFFER_FRAMES = 76
+        private const val RAW_OVERLAP_SAMPLES = 512 - 160 // 352
+        private const val MEL_INPUT_SAMPLES = RAW_OVERLAP_SAMPLES + CHUNK_SAMPLES // 1632
+        private const val EMBEDDING_SIZE = 96
+        private const val EMBEDDING_BUFFER_FRAMES = 16
     }
 }

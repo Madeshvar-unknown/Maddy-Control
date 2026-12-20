@@ -36,7 +36,8 @@ android {
 }
 
 dependencies {
-    // Offline "Hey Maddy" wake word (arm64-v8a native recognizer). The model itself is
-    // fetched at build time by CI into app/src/main/assets/model-en-us/ (see .gitignore).
-    implementation("com.alphacephei:vosk-android:0.3.47")
+    // Offline "Hey Maddy" wake word (openWakeWord ONNX models, arm64-v8a native runtime).
+    // Models live in app/src/main/assets/ (melspectrogram.onnx and embedding_model.onnx are
+    // fetched at build time by CI; hey_maddy.onnx is provided locally).
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
 }

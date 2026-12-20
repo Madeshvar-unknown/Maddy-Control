@@ -51,23 +51,21 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x gradlew
 
-      - name: Download Vosk model (en-us small)
+      - name: Download openWakeWord backbone models
         run: |
-          MODEL_DIR="app/src/main/assets/model-en-us"
-          if [ ! -f "$MODEL_DIR/conf/mfcc.conf" ]; then
-            echo "Downloading vosk-model-small-en-us-0.15 ..."
-            rm -rf /tmp/vosk-model /tmp/vosk-model.zip "$MODEL_DIR"
-            curl -L -o /tmp/vosk-model.zip "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
-            mkdir -p /tmp/vosk-model "$MODEL_DIR"
-            unzip -q /tmp/vosk-model.zip -d /tmp/vosk-model
-          # Take the PARENT directory of conf/, not conf/ itself
-          MODEL_ROOT=$(dirname "$(find /tmp/vosk-model -type d -name conf | head -n 1)")
-          echo "Model root in zip: $MODEL_ROOT"
-          cp -r "$MODEL_ROOT"/* "$MODEL_DIR"/
-          # Vosk StorageService.unpack requires a uuid file in the model root
-          cat /proc/sys/kernel/random/uuid > "$MODEL_DIR/uuid"
-          rm -rf /tmp/vosk-model /tmp/vosk-model.zip
+          ASSETS_DIR="app/src/main/assets"
+          mkdir -p "$ASSETS_DIR"
+          if [ ! -f "$ASSETS_DIR/melspectrogram.onnx" ]; then
+            echo "Downloading melspectrogram.onnx ..."
+            curl -L --fail -o "$ASSETS_DIR/melspectrogram.onnx" \
+              "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/melspectrogram.onnx"
           fi
+          if [ ! -f "$ASSETS_DIR/embedding_model.onnx" ]; then
+            echo "Downloading embedding_model.onnx ..."
+            curl -L --fail -o "$ASSETS_DIR/embedding_model.onnx" \
+              "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/embedding_model.onnx"
+          fi
+          ls -lh "$ASSETS_DIR"
 
       - name: Build debug APK
         run: ./gradlew assembleDebug --no-daemon --stacktrace
