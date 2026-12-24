@@ -17,7 +17,7 @@ apps (such as Google Pay) are not blocked and routing runs 100% in-process.
 
 1. Installs `cactus-compute` via Python and runs `cactus build --platform android-arm64 --out cactus_android`.
 2. Copies the 20-layer `needle3.cact` (~29 MB) into `app/src/main/assets/needle3.cact`.
-3. Builds `rust/` with `cargo ndk -t arm64-v8a -p 26` linking statically against `cactus_android/libcactus.a` into `app/src/main/jniLibs/arm64-v8a/libmaddy_core.so`.
+3. Builds `rust/` with `cargo ndk -t arm64-v8a --platform 26` linking statically against `cactus_android/libcactus.a` into `app/src/main/jniLibs/arm64-v8a/libmaddy_core.so`.
 4. Downloads the `openWakeWord` backbone models (`melspectrogram.onnx`, `embedding_model.onnx`).
 5. Assembles and uploads `app/build/outputs/apk/debug/app-debug.apk`.
 
