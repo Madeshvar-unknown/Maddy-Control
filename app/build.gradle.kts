@@ -33,11 +33,17 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+
+    androidResources {
+        // Keep Needle 3 weights uncompressed so first-launch copy to filesDir is fast
+        // and AssetFileDescriptor.length reports the exact file size.
+        noCompress += "cact"
+    }
 }
 
 dependencies {
     // Offline "Hey Maddy" wake word (openWakeWord ONNX models, arm64-v8a native runtime).
-    // Models live in app/src/main/assets/ (melspectrogram.onnx and embedding_model.onnx are
-    // fetched at build time by CI; hey_maddy.onnx is provided locally).
+    // Models live in app/src/main/assets/ (melspectrogram.onnx, embedding_model.onnx, and
+    // needle3.cact are fetched at build time by CI; hey_maddy.onnx is provided locally).
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
 }

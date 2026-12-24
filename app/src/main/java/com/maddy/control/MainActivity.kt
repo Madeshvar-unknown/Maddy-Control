@@ -3,8 +3,8 @@ package com.maddy.control
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.BroadcastReceiver
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -16,7 +16,6 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -32,31 +31,25 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import org.json.JSONObject
+import android.widget.Toast
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledFuture
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 /**
- * Phase 3 assistant: scrollable chat history, mic input, spoken replies and
- * any-app launching, all on top of the unchanged Phase 1/2 device proofs.
- * Phase 4 adds the "Hey Maddy" wake-word loop: [WakeWordService] sleeps until
- * the wake phrase, this activity auto-listens for one command, then resumes
- * the service so it sleeps again.
+ * MaddyControl assistant UI:
+ * - On-device "Hey Maddy" wake word via [WakeWordService] (openWakeWord ONNX).
+ * - Dictation via [SpeechRecognizer] and spoken replies via [TextToSpeech].
+ * - On-device tool calling via [NeedleRouter] (Cactus Needle 3, no Accessibility Service).
  */
 class MainActivity : Activity() {
 
     private lateinit var actions: DeviceActions
-    private lateinit var statusDot: TextView
-    private lateinit var statusText: TextView
-    private lateinit var serverDot: TextView
-    private lateinit var serverText: TextView
-    private lateinit var toggleText: TextView
+    private lateinit var modelDot: TextView
+    private lateinit var modelText: TextView
     private lateinit var wakeStatusText: TextView
     private lateinit var wakeDebugText: TextView
     private lateinit var inputView: EditText
@@ -64,7 +57,6 @@ class MainActivity : Activity() {
     private lateinit var chatScroll: ScrollView
     private lateinit var chatContainer: LinearLayout
     private lateinit var logView: TextView
-    private lateinit var dumpView: TextView
     private lateinit var debugPanel: LinearLayout
     private lateinit var debugHeader: TextView
     private lateinit var voiceChip: TextView
@@ -82,9 +74,9 @@ class MainActivity : Activity() {
     private var resumed = false
 
     /**
-     * A wake-initiated command cycle is in progress (auto-listen → execution →
-     * spoken reply). Wake-word sleep resumes only when this cycle finishes, so
-     * manual Talk sessions never trigger a spurious resume.
+     * A wake-initiated command cycle is in progress (auto-listen → routing →
+     * execution → spoken reply). Wake-word sleep resumes only when this cycle
+     * finishes, so manual Talk sessions never trigger a spurious resume.
      */
     private var wakeSessionActive = false
 
@@ -92,6 +84,8 @@ class MainActivity : Activity() {
     private var awaitingReplySpeech = false
     private var expectedReplyUtteranceId: String? = null
     private var utteranceCounter = 0
+
+    private var confirmDialog: AlertDialog? = null
 
     /** Live wake-word status lines from WakeWordService ("Wake: listening", …). */
     private val wakeStatusReceiver = object : BroadcastReceiver() {
@@ -101,7 +95,7 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Live Vosk diagnostic lines from WakeWordService ("Heard: …", …), shown on the UI thread. */
+    /** Live diagnostic lines from WakeWordService ("Wake score: …", …), shown on the UI thread. */
     private val wakeDebugReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val text = intent?.getStringExtra(WakeWordService.EXTRA_WAKE_DEBUG_TEXT) ?: return
@@ -115,35 +109,20 @@ class MainActivity : Activity() {
     private var recognizer: SpeechRecognizer? = null
     private var listening = false
 
-    private var askedContacts = false
-
     private val main = Handler(Looper.getMainLooper())
     private val torchOn = AtomicBoolean(false)
 
-    /** Parsing + model calls + blocking UI automation run here, never on the UI thread. */
+    /** Model extraction/init, Needle 3 inference, and file actions run here, never on the UI thread. */
     private val worker = Executors.newSingleThreadExecutor()
-    private val health = Executors.newSingleThreadScheduledExecutor()
-    private var healthTick: ScheduledFuture<*>? = null
-
-    private val statusTick = object : Runnable {
-        override fun run() {
-            refreshStatus()
-            main.postDelayed(this, 1_000L)
-        }
-    }
 
     private data class StatusRow(val view: LinearLayout, val dot: TextView, val label: TextView)
 
-    private data class Reply(
-        val action: String,
-        val target: String,
-        val value: String,
-        val reply: String,
-        val actions: List<Reply> = emptyList(),
+    /** One dispatcher result: a status line, a chat bubble message, and an optional toast. */
+    private data class Outcome(
+        val log: String,
+        val message: String? = null,
+        val toast: String? = null,
     )
-
-    /** One dispatcher result: a status line, plus an optional extra chat bubble. */
-    private data class Outcome(val log: String, val message: String? = null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -158,6 +137,7 @@ class MainActivity : Activity() {
         refreshWakeStatusFromPrefs()
         refreshWakeDebugFromPrefs()
         addBubble(LABEL_MADDY, "Ready. Tap the mic or type a command.")
+        initNeedleRouter()
 
         // Wake launch arrives here when no live instance exists to take onNewIntent.
         val launchingFromWake =
@@ -187,12 +167,8 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         resumed = true
-        refreshStatus()
         refreshWakeStatusFromPrefs()
         refreshWakeDebugFromPrefs()
-        main.removeCallbacks(statusTick)
-        main.post(statusTick)
-        startHealthPolling()
         if (pendingAutoListen) {
             pendingAutoListen = false
             autoListenFromWake()
@@ -202,9 +178,6 @@ class MainActivity : Activity() {
     override fun onPause() {
         resumed = false
         val dictationAborted = listening
-        main.removeCallbacks(statusTick)
-        healthTick?.cancel(false)
-        healthTick = null
         stopListening()
         // Dictation was cut short by leaving the app: return to wake sleep
         // instead of leaving the service paused with no cycle to finish it.
@@ -215,8 +188,9 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         runCatching { unregisterReceiver(wakeStatusReceiver) }
         runCatching { unregisterReceiver(wakeDebugReceiver) }
-        main.removeCallbacks(statusTick)
         main.removeCallbacks(listenTimeout)
+        confirmDialog?.dismiss()
+        confirmDialog = null
         stopListening()
         recognizer?.destroy()
         recognizer = null
@@ -224,7 +198,6 @@ class MainActivity : Activity() {
         tts?.shutdown()
         tts = null
         worker.shutdownNow()
-        health.shutdownNow()
         super.onDestroy()
     }
 
@@ -237,16 +210,11 @@ class MainActivity : Activity() {
 
         root.addView(buildHeader())
 
-        val accessibility = statusRow()
-        statusDot = accessibility.dot
-        statusText = accessibility.label
-        root.addView(accessibility.view)
-
-        val server = statusRow()
-        serverDot = server.dot
-        serverText = server.label
-        server.label.text = "llama-server · …"
-        root.addView(server.view)
+        val model = statusRow()
+        modelDot = model.dot
+        modelText = model.label
+        showModelStatus(ready = false, label = "Needle 3 · Loading…")
+        root.addView(model.view)
 
         wakeStatusText = TextView(this).apply {
             text = "Wake: off"
@@ -256,15 +224,6 @@ class MainActivity : Activity() {
             setPadding(0, dp(2), 0, dp(6))
         }
         root.addView(wakeStatusText)
-
-        toggleText = TextView(this).apply {
-            text = "Last toggle · ${MaddyAccessibilityService.lastToggleReport}"
-            setTextColor(getColor(R.color.text_secondary))
-            typeface = Typeface.MONOSPACE
-            textSize = 11f
-            setPadding(0, dp(2), 0, dp(6))
-        }
-        root.addView(toggleText)
 
         wakeDebugText = TextView(this).apply {
             text = "Wake debug: idle"
@@ -315,7 +274,7 @@ class MainActivity : Activity() {
             setTypeface(typeface, Typeface.BOLD)
         })
         titles.addView(TextView(this).apply {
-            text = "Phase 3 · local agent"
+            text = "Phase 2 · Needle 3 router"
             setTextColor(getColor(R.color.text_secondary))
             textSize = 12f
         })
@@ -418,7 +377,7 @@ class MainActivity : Activity() {
         val wrapper = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
         debugHeader = TextView(this).apply {
-            text = "$DEBUG_COLLAPSED  Debug & Phase 1 Tests"
+            text = "$DEBUG_COLLAPSED  Debug & Quick Actions"
             setTextColor(getColor(R.color.text_secondary))
             textSize = 12f
             letterSpacing = 0.06f
@@ -437,34 +396,15 @@ class MainActivity : Activity() {
             setPadding(0, 0, 0, dp(4))
         }
 
-        content.addView(actionButton("Open Accessibility Settings") { openAccessibilitySettings() })
-        content.addView(actionButton("Test Tap Center") { testTapCenter() })
         content.addView(actionButton("Toggle Flashlight") { toggleTorch() })
-        content.addView(actionButton("Toggle Wi-Fi (Settings)") { toggleQuickTile("Wi-Fi") })
-        content.addView(actionButton("Toggle Bluetooth (Settings)") { toggleQuickTile("Bluetooth") })
-        content.addView(actionButton("Dump Screen JSON") { dumpScreen() })
-
-        content.addView(sectionLabel("SCREEN DUMP"))
-        dumpView = TextView(this).apply {
-            text = "[]"
-            setTextColor(getColor(R.color.text_primary))
-            typeface = Typeface.MONOSPACE
-            textSize = 9f
-            setTextIsSelectable(true)
-            setPadding(dp(10), dp(10), dp(10), dp(10))
-        }
-        val dumpScroll = ScrollView(this).apply {
-            setBackgroundColor(getColor(R.color.surface))
-            addView(dumpView)
-        }
-        content.addView(
-            dumpScroll,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(140)),
-        )
+        content.addView(actionButton("Open Wi-Fi Settings") { openSettingsSection("wifi") })
+        content.addView(actionButton("Open Bluetooth Settings") { openSettingsSection("bluetooth") })
+        content.addView(actionButton("Open Developer Options") { openSettingsSection("developer") })
+        content.addView(actionButton("Needle 3 Model Status") { reportModelStatus() })
 
         debugPanel.addView(
             ScrollView(this).apply { addView(content) },
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(240)),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
         )
         wrapper.addView(debugPanel)
         return wrapper
@@ -472,15 +412,7 @@ class MainActivity : Activity() {
 
     private fun setDebugExpanded(expanded: Boolean) {
         debugPanel.visibility = if (expanded) View.VISIBLE else View.GONE
-        debugHeader.text = "${if (expanded) DEBUG_EXPANDED else DEBUG_COLLAPSED}  Debug & Phase 1 Tests"
-    }
-
-    private fun sectionLabel(label: String): TextView = TextView(this).apply {
-        text = label
-        setTextColor(getColor(R.color.text_secondary))
-        textSize = 10f
-        letterSpacing = 0.1f
-        setPadding(0, dp(10), 0, dp(6))
+        debugHeader.text = "${if (expanded) DEBUG_EXPANDED else DEBUG_COLLAPSED}  Debug & Quick Actions"
     }
 
     private fun actionButton(label: String, onClick: () -> Unit): Button =
@@ -555,7 +487,42 @@ class MainActivity : Activity() {
         SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
 
     // -----------------------------------------------------------------------
-    // Phase 3: Text-to-Speech readout.
+    // Needle 3 initialization and status.
+    // -----------------------------------------------------------------------
+
+    private fun initNeedleRouter() {
+        worker.execute {
+            val result = NeedleRouter.ensureInitialized(this)
+            main.post {
+                if (result.ok) {
+                    showModelStatus(ready = true, label = "Needle 3 · READY")
+                } else {
+                    val detail = result.error ?: "unavailable"
+                    showModelStatus(ready = false, label = "Needle 3 · OFFLINE")
+                    log("Needle 3: $detail")
+                }
+            }
+        }
+    }
+
+    private fun showModelStatus(ready: Boolean, label: String) {
+        val color = getColor(if (ready) R.color.accent else R.color.danger)
+        modelDot.setTextColor(color)
+        modelText.setTextColor(color)
+        modelText.text = label
+    }
+
+    private fun reportModelStatus() {
+        val file = NeedleRouter.getModelFile(this)
+        val sizeMb = if (file.isFile) String.format(Locale.US, "%.1f MB", file.length() / 1_000_000.0) else "missing"
+        val ready = NeedleRouter.isReady()
+        val msg = "Needle 3 ready=$ready · ${file.name} ($sizeMb) @ ${file.absolutePath}"
+        log(msg)
+        addBubble(LABEL_MADDY, msg)
+    }
+
+    // -----------------------------------------------------------------------
+    // Text-to-Speech readout.
     // -----------------------------------------------------------------------
 
     private fun initTts() {
@@ -574,7 +541,6 @@ class MainActivity : Activity() {
 
             override fun onDone(utteranceId: String?) = onUtteranceFinished(utteranceId)
 
-            // Deprecated single-arg form; the (id, code) default delegates here.
             @Suppress("DEPRECATION")
             override fun onError(utteranceId: String?) = onUtteranceFinished(utteranceId)
         })
@@ -586,12 +552,6 @@ class MainActivity : Activity() {
         if (!voiceReplyOn) runCatching { engine.stop() }
     }
 
-    /**
-     * Speaks [reply] when Voice Reply is ON; returns true only when speech was
-     * actually queued, so the wake loop knows whether to wait for onDone.
-     * Each utterance gets a fresh ID: QUEUE_FLUSH interruptions of earlier
-     * bubbles report under their own IDs and must not end the wake cycle.
-     */
     private fun speak(reply: String): Boolean {
         if (!voiceReplyOn || !ttsReady) return false
         val text = reply.trim()
@@ -612,11 +572,6 @@ class MainActivity : Activity() {
         return false
     }
 
-    /**
-     * TTS finished (done or error) for some utterance. Only the reply that a
-     * wake cycle is explicitly awaiting ends the cycle: stale IDs from flushed
-     * bubbles and unrelated announcements ("Voice reply on.") are ignored.
-     */
     private fun onUtteranceFinished(utteranceId: String?) {
         main.post {
             if (!awaitingReplySpeech) return@post
@@ -657,10 +612,9 @@ class MainActivity : Activity() {
     }
 
     // -----------------------------------------------------------------------
-    // Phase 4: "Hey Maddy" wake-word toggle (service lifecycle + return to sleep).
+    // "Hey Maddy" wake-word toggle (service lifecycle + return to sleep).
     // -----------------------------------------------------------------------
 
-    /** Shows one wake-word status line; optionally mirrors it into prefs for relaunch. */
     private fun showWakeStatus(status: String, persist: Boolean = true) {
         if (::wakeStatusText.isInitialized) wakeStatusText.text = status
         if (persist && ::prefs.isInitialized) {
@@ -668,7 +622,6 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Re-reads the service's last published status (it outlives this activity). */
     private fun refreshWakeStatusFromPrefs() {
         val saved = prefs.getString(WakeWordService.KEY_WAKE_STATUS, null)
         if (!saved.isNullOrBlank() && ::wakeStatusText.isInitialized) {
@@ -676,18 +629,15 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Shows one live Vosk diagnostic line; callers run on the UI thread. */
     private fun showWakeDebug(text: String) {
         if (::wakeDebugText.isInitialized) wakeDebugText.text = text
     }
 
-    /** Re-reads the last debug line (it outlives this activity). */
     private fun refreshWakeDebugFromPrefs() {
         val saved = prefs.getString(WakeWordService.KEY_WAKE_DEBUG_TEXT, null)
         if (!saved.isNullOrBlank()) showWakeDebug(saved)
     }
 
-    // Flagged overload is API 33+; the legacy branch is API 26–32 (see service).
     @SuppressLint("UnspecifiedRegisterReceiverFlag")
     private fun registerWakeStatusReceiver() {
         val filter = IntentFilter(WakeWordService.ACTION_WAKE_STATUS)
@@ -699,7 +649,6 @@ class MainActivity : Activity() {
         }
     }
 
-    // Flagged overload is API 33+; the legacy branch is API 26–32 (see service).
     @SuppressLint("UnspecifiedRegisterReceiverFlag")
     private fun registerWakeDebugReceiver() {
         val filter = IntentFilter(WakeWordService.ACTION_WAKE_DEBUG)
@@ -734,7 +683,6 @@ class MainActivity : Activity() {
             setWakeWordEnabled(true)
             startWakeWordService()
         } else {
-            // Chip stays OFF until the grants land in onRequestPermissionsResult.
             pendingWakeWordStart = true
             requestPermissions(missing.toTypedArray(), REQUEST_WAKE_WORD)
             log("Allow microphone access (and notifications) to use the wake word.")
@@ -763,7 +711,6 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Stops the service outright; its onDestroy releases the mic and wake lock. */
     private fun stopWakeWordService() {
         pendingWakeWordStart = false
         wakeSessionActive = false
@@ -773,11 +720,6 @@ class MainActivity : Activity() {
             .onFailure { Log.w(TAG, "Stop WakeWordService failed: ${it.message}") }
     }
 
-    /**
-     * EXTRA_AUTO_LISTEN (from onCreate/onNewIntent): capture one command. When
-     * the activity is paused the capture is deferred to onResume so the
-     * recognizer never starts in the background.
-     */
     private fun handleAutoListenIntent(intent: Intent?) {
         if (intent?.getBooleanExtra(WakeWordService.EXTRA_AUTO_LISTEN, false) != true) return
         intent.removeExtra(WakeWordService.EXTRA_AUTO_LISTEN)
@@ -790,7 +732,6 @@ class MainActivity : Activity() {
 
     private fun autoListenFromWake() {
         wakeSessionActive = true
-        // A stale TTS completion for the previous cycle must not end this one.
         awaitingReplySpeech = false
         expectedReplyUtteranceId = null
         stopSpeaking()
@@ -803,7 +744,6 @@ class MainActivity : Activity() {
         startListening()
     }
 
-    /** Ends a wake cycle and returns the service to sleep, if Wake Word is ON. */
     private fun finishWakeSession() {
         if (!wakeSessionActive) return
         wakeSessionActive = false
@@ -814,8 +754,6 @@ class MainActivity : Activity() {
 
     private fun resumeWakeWordIfEnabled() {
         if (!wakeWordOn) return
-        // Package-scoped broadcast: only the live service's receiver hears it,
-        // so a stopped service is never resurrected by a late resume.
         val intent = Intent(WakeWordService.ACTION_RESUME_WAKE_WORD).setPackage(packageName)
         runCatching { applicationContext.sendBroadcast(intent) }
             .onFailure { Log.w(TAG, "Resume wake word failed: ${it.message}") }
@@ -823,16 +761,12 @@ class MainActivity : Activity() {
     }
 
     // -----------------------------------------------------------------------
-    // Phase 3: SpeechRecognizer mic input.
+    // SpeechRecognizer mic input.
     // -----------------------------------------------------------------------
 
     private fun onMicTapped() {
-        // Manual takeover: a stale reply completion must not end the cycle;
-        // the manual dictation's own outcome finishes it instead. Tapping
-        // Talk to cancel an in-progress dictation ends the wake cycle here.
         awaitingReplySpeech = false
         expectedReplyUtteranceId = null
-        // Maddy must never hear its own reply.
         stopSpeaking()
         if (listening) {
             stopListening()
@@ -867,7 +801,6 @@ class MainActivity : Activity() {
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
-            // Local recognition when the device has the offline model.
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
         }
 
@@ -898,7 +831,6 @@ class MainActivity : Activity() {
         setListening(false)
     }
 
-    /** Cancels and destroys the active recognizer so the next tap starts fresh. */
     private fun releaseRecognizer() {
         val old = recognizer ?: return
         recognizer = null
@@ -915,7 +847,6 @@ class MainActivity : Activity() {
         micButton.setTextColor(getColor(if (active) R.color.accent else R.color.text_primary))
     }
 
-    /** Resets the mic if the recognizer never reports back. */
     private val listenTimeout = Runnable {
         if (listening) {
             releaseRecognizer()
@@ -927,13 +858,9 @@ class MainActivity : Activity() {
 
     private val recognitionListener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) = setListening(true)
-
         override fun onBeginningOfSpeech() = Unit
-
         override fun onRmsChanged(rmsdB: Float) = Unit
-
         override fun onBufferReceived(buffer: ByteArray?) = Unit
-
         override fun onEndOfSpeech() = setListening(false)
 
         override fun onError(error: Int) {
@@ -1007,7 +934,6 @@ class MainActivity : Activity() {
                 } else {
                     log("Microphone permission denied.")
                     addBubble(LABEL_MADDY, "I need microphone access for voice input. The keyboard still works.")
-                    // A wake cycle that cannot listen must still return to sleep.
                     finishWakeSession()
                 }
             }
@@ -1023,8 +949,6 @@ class MainActivity : Activity() {
                             grantResults[index] == PackageManager.PERMISSION_GRANTED
                     }
                 }
-                // Only permissions actually asked about can be missing here;
-                // anything not asked was already granted before the request.
                 val micGranted = byPermission[Manifest.permission.RECORD_AUDIO]
                     ?: hasPermission(Manifest.permission.RECORD_AUDIO)
                 val notificationsGranted =
@@ -1044,26 +968,18 @@ class MainActivity : Activity() {
                     addBubble(LABEL_MADDY, "I need microphone access to hear \"Hey Maddy\".")
                 }
             }
-            REQUEST_CONTACTS -> {
-                if (granted) {
-                    log("Contacts access granted.")
-                } else {
-                    log("Contacts permission denied.")
-                    addBubble(LABEL_MADDY, "Contacts access denied — I'll open WhatsApp instead of the chat.")
-                }
-            }
         }
     }
 
     // -----------------------------------------------------------------------
-    // Text -> Rust -> device action -> chat + spoken reply.
+    // Text -> Needle 3 router -> confidence gate -> tool execution.
     // -----------------------------------------------------------------------
 
     private fun sendInput() {
         runInput(inputView.text.toString())
     }
 
-    /** Single pipeline for typed and dictated input. */
+    /** Single pipeline for typed and dictated commands. */
     private fun runInput(raw: String) {
         val text = raw.trim()
         if (text.isEmpty()) return
@@ -1071,258 +987,199 @@ class MainActivity : Activity() {
         addBubble(LABEL_YOU, text)
 
         worker.execute {
-            val reply = runCatching { parse(MaddyBridge.processInput(text)) }
-                .getOrElse { Reply("chat", "", "", "Native bridge unavailable: ${it.message}") }
-            val outcome = runCatching {
-                if (reply.actions.isNotEmpty()) dispatchSequence(reply.actions) else dispatch(reply)
-            }.getOrElse { Outcome("action failed: ${it.message}") }
-
-            main.post {
-                val bubbles = mutableListOf<String>()
-                if (reply.action != "open_app") {
-                    bubbles.add(reply.reply.ifBlank { "Done." })
-                }
-                outcome.message?.let { bubbles.add(it) }
-                if (bubbles.isEmpty()) {
-                    bubbles.add(reply.reply.ifBlank { "Done." })
-                }
-                var spoke = false
-                bubbles.forEach {
-                    addBubble(LABEL_MADDY, it)
-                    if (speak(it)) spoke = true
-                }
-                if (outcome.log.isNotEmpty()) log(outcome.log)
-
-                // Return to wake-word sleep: after the spoken reply finishes
-                // when Voice Reply queued speech, otherwise right now.
-                if (wakeSessionActive) {
-                    if (voiceReplyOn && spoke) {
-                        awaitingReplySpeech = true
+            if (!NeedleRouter.isReady()) {
+                val init = NeedleRouter.ensureInitialized(this)
+                main.post {
+                    if (init.ok) {
+                        showModelStatus(ready = true, label = "Needle 3 · READY")
                     } else {
-                        finishWakeSession()
+                        showModelStatus(ready = false, label = "Needle 3 · OFFLINE")
                     }
                 }
-            }
-        }
-    }
-
-    private fun parse(raw: String): Reply {
-        val json = JSONObject(raw.ifBlank { "{}" })
-        val base = parseReplyObject(json)
-        val array = json.optJSONArray("actions") ?: return base
-        val sequence = buildList {
-            for (index in 0 until array.length()) {
-                array.optJSONObject(index)?.let { add(parseReplyObject(it)) }
-            }
-        }
-        return base.copy(actions = sequence)
-    }
-
-    private fun parseReplyObject(json: JSONObject): Reply = Reply(
-        action = json.optString("action", "chat"),
-        target = json.optString("target"),
-        value = json.optString("value"),
-        reply = json.optString("reply"),
-    )
-
-    /** Runs [reply] on the worker thread; returns a status line for the log. */
-    private fun dispatch(reply: Reply): Outcome {
-        val service = MaddyAccessibilityService.instance
-        return when (reply.action) {
-            "chat" -> Outcome("")
-            "toggle_wifi" -> Outcome(toggleTile(listOf("Wi-Fi"), service))
-            "toggle_bluetooth" -> Outcome(toggleTile(listOf("Bluetooth"), service))
-            "toggle_data" -> Outcome(toggleTile(listOf("Mobile data", "Mobile Data", "Data"), service))
-            "toggle_torch" -> {
-                val next = when (reply.value) {
-                    "on" -> true
-                    "off" -> false
-                    else -> !torchOn.get()
+                if (!init.ok) {
+                    val msg = "Needle 3 unavailable: ${init.error ?: "init failed"}"
+                    main.post { finishWithReply(Outcome(log = msg, message = msg)) }
+                    return@execute
                 }
-                val ok = actions.setTorch(next)
-                if (ok) torchOn.set(next)
-                Outcome("torch ${if (next) "ON" else "OFF"} -> $ok")
             }
-            "open_app" -> launchAppByName(reply.target)
-            "whatsapp_send" -> sendWhatsApp(reply.target, reply.value)
-            "whatsapp_open_chat" -> openWhatsAppChat(reply.target)
-            "press_back" -> Outcome("back -> ${service?.pressBack() ?: false}")
-            "press_home" -> Outcome("home -> ${service?.pressHome() ?: false}")
-            "click_text" -> Outcome("click \"${reply.target}\" -> ${service?.clickByText(reply.target) ?: false}")
-            "dump_screen" -> {
-                if (service == null) {
-                    Outcome(SERVICE_DISABLED)
+
+            val result = NeedleRouter.route(text)
+            main.post { handleRouteResult(result) }
+        }
+    }
+
+    private fun handleRouteResult(result: NeedleRouter.RouteResult) {
+        if (!result.success) {
+            val detail = result.error ?: "Needle 3 failed."
+            finishWithReply(Outcome(log = detail, message = detail))
+            return
+        }
+
+        val scoreText = String.format(Locale.US, "%.2f", result.confidence)
+        val firstCall = result.toolCalls.firstOrNull()
+
+        when {
+            result.decision == NeedleRouter.GateDecision.NO_MATCH || firstCall == null -> {
+                val logLine = if (firstCall != null) {
+                    "Needle 3 · ${firstCall.name} ($scoreText) -> no_match"
                 } else {
-                    val json = service.dumpScreen()
-                    main.post {
-                        dumpView.text = json
-                        setDebugExpanded(true)
-                    }
-                    Outcome("dumped ${json.length} chars")
+                    "Needle 3 · empty ($scoreText) -> no_match"
                 }
-            }
-            else -> Outcome("unknown action ${reply.action}")
-        }
-    }
-
-    /**
-     * Runs a chained multi-toggle sequence on the current worker thread, leaving
-     * ColorOS time to finish the first Settings toggle and Back press before the
-     * next surface is opened.
-     */
-    private fun dispatchSequence(actions: List<Reply>): Outcome {
-        val logs = mutableListOf<String>()
-        actions.forEachIndexed { index, action ->
-            if (index > 0) {
-                try {
-                    Thread.sleep(TOGGLE_SEQUENCE_GAP_MS)
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    logs.add("sequence interrupted")
-                    return Outcome(logs.joinToString(" · "))
-                }
-            }
-            val outcome = dispatch(action)
-            if (outcome.log.isNotEmpty()) logs.add(outcome.log)
-        }
-        return Outcome(logs.joinToString(" · "))
-    }
-
-    /** Phase 3: any installed app, by package name or spoken label. */
-    private fun launchAppByName(target: String): Outcome {
-        val result = runCatching { actions.resolveAndLaunch(target) }
-            .getOrElse {
-                return Outcome(
-                    "launch failed: ${it.message}",
-                    "I couldn't find an app named \"$target\".",
+                finishWithReply(
+                    Outcome(
+                        log = logLine,
+                        message = NO_MATCH_MESSAGE,
+                        toast = NO_MATCH_MESSAGE,
+                    ),
                 )
             }
+            result.decision == NeedleRouter.GateDecision.CONFIRM -> {
+                val summary = NeedleRouter.formatCall(firstCall)
+                val logLine = "Needle 3 · $summary ($scoreText) -> confirm"
+                log(logLine)
+                addBubble(LABEL_MADDY, "Confirm ($scoreText): run $summary?")
+                showConfirmDialog(firstCall, result.confidence)
+            }
+            else -> {
+                val summary = NeedleRouter.formatCall(firstCall)
+                log("Needle 3 · $summary ($scoreText) -> execute")
+                executeToolCall(firstCall, result.confidence)
+            }
+        }
+    }
 
-        return if (result.launched) {
-            val label = result.label?.takeIf { it.isNotBlank() } ?: target
-            Outcome(
-                "launch $label (${result.packageName}) -> true",
-                "Opening $label.",
+    private fun showConfirmDialog(call: NeedleRouter.ToolCall, confidence: Double) {
+        if (isFinishing || isDestroyed) {
+            finishWakeSession()
+            return
+        }
+        val summary = NeedleRouter.formatCall(call)
+        val percent = (confidence * 100.0).toInt()
+        confirmDialog?.dismiss()
+        var handled = false
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Confirm action ($percent% confidence)")
+            .setMessage("Run $summary?")
+            .setPositiveButton("Run") { _, _ ->
+                handled = true
+                executeToolCall(call, confidence)
+            }
+            .setNegativeButton("Cancel") { _, _ ->
+                handled = true
+                finishWithReply(Outcome(log = "Cancelled $summary.", message = "Cancelled."))
+            }
+            .setOnDismissListener {
+                confirmDialog = null
+                if (!handled) finishWakeSession()
+            }
+            .create()
+        confirmDialog = dialog
+        dialog.show()
+    }
+
+    private fun executeToolCall(call: NeedleRouter.ToolCall, confidence: Double) {
+        val scoreText = String.format(Locale.US, "%.2f", confidence)
+        worker.execute {
+            val outcome = runCatching { dispatchTool(call, scoreText) }
+                .getOrElse { error ->
+                    Outcome(
+                        log = "${call.name} failed: ${error.message}",
+                        message = "Action failed: ${error.message}",
+                    )
+                }
+            main.post { finishWithReply(outcome) }
+        }
+    }
+
+    private fun dispatchTool(call: NeedleRouter.ToolCall, scoreText: String): Outcome =
+        when (call.name) {
+            "open_app" -> {
+                val appName = call.arguments.optString("app_name").trim()
+                val launch = actions.resolveAndLaunch(appName)
+                if (launch.launched) {
+                    val label = launch.label?.takeIf { it.isNotBlank() } ?: appName
+                    Outcome(
+                        log = "open_app($appName) [$scoreText] -> ${launch.packageName}",
+                        message = "Opening $label.",
+                    )
+                } else {
+                    Outcome(
+                        log = "open_app($appName) [$scoreText] -> false",
+                        message = "I couldn't find an app named \"$appName\".",
+                    )
+                }
+            }
+            "find_duplicates" -> {
+                val folder = call.arguments.optString("folder", "Downloads").ifBlank { "Downloads" }
+                val report = actions.findDuplicates(folder)
+                Outcome(log = "${report.log} [$scoreText]", message = report.message)
+            }
+            "organize_files" -> {
+                val folder = call.arguments.optString("folder", "Downloads").ifBlank { "Downloads" }
+                val report = actions.organizeFiles(folder)
+                Outcome(log = "${report.log} [$scoreText]", message = report.message)
+            }
+            "open_pdf" -> {
+                val query = call.arguments.optString("query").trim()
+                val report = actions.openPdf(query)
+                Outcome(log = "${report.log} [$scoreText]", message = report.message)
+            }
+            "open_settings" -> {
+                val section = call.arguments.optString("section").trim()
+                val action = call.arguments.optString("action", "open").ifBlank { "open" }
+                val opened = actions.openSettingsPanel(section)
+                val note = if (action != "open") {
+                    " Toggle it directly on screen (Accessibility Service is disabled)."
+                } else {
+                    ""
+                }
+                val sectionLabel = if (section.equals("usb_debugging", ignoreCase = true)) {
+                    "Developer options (USB debugging)"
+                } else {
+                    "$section settings"
+                }
+                Outcome(
+                    log = "open_settings($section, action=$action) [$scoreText] -> $opened",
+                    message = if (opened) {
+                        "Opening $sectionLabel.$note"
+                    } else {
+                        "Couldn't open $sectionLabel."
+                    },
+                )
+            }
+            "wake_maddy_chat" -> Outcome(
+                log = "wake_maddy_chat [$scoreText] -> $CHAT_COMING_SOON",
+                message = CHAT_COMING_SOON,
+                toast = CHAT_COMING_SOON,
             )
-        } else {
-            Outcome(
-                "launch \"$target\" -> false",
-                "I couldn't find an app named \"$target\".",
-            )
-        }
-    }
-
-    /** Incomplete WhatsApp command: open the contact's chat without text. */
-    private fun openWhatsAppChat(contact: String): Outcome {
-        if (contact.isNotBlank() && !actions.hasContactsPermission()) {
-            requestContactsPermissionOnce()
-            val opened = actions.openWhatsApp()
-            return Outcome("whatsapp: contacts permission needed · opened WhatsApp -> $opened")
-        }
-        val result = actions.openWhatsAppChat(contact)
-        return Outcome("whatsapp open chat for $contact -> ${result.started} · ${result.detail}")
-    }
-
-    /** Phase 3: contact lookup, WhatsApp intent, then one Send tap. */
-    private fun sendWhatsApp(contact: String, message: String): Outcome {
-        if (message.isBlank()) {
-            return Outcome("whatsapp: empty message", "Tell me what to say to $contact.")
-        }
-        if (contact.isNotBlank() && !actions.hasContactsPermission()) {
-            requestContactsPermissionOnce()
-            val opened = actions.openWhatsApp()
-            return Outcome(
-                "whatsapp: contacts permission needed · opened WhatsApp -> $opened",
-                "I need contacts access to find $contact. Allow it and ask again — WhatsApp is open for now.",
+            else -> Outcome(
+                log = "unknown tool ${call.name} [$scoreText]",
+                message = NO_MATCH_MESSAGE,
+                toast = NO_MATCH_MESSAGE,
             )
         }
 
-        val send = actions.sendWhatsAppMessage(contact, message)
-        if (!send.chatOpened) return Outcome(send.detail)
-
-        val service = MaddyAccessibilityService.instance
-        val tapped = service?.autoClickSendButton() ?: false
-        return Outcome(
-            if (service == null) "${send.detail} · $SERVICE_DISABLED"
-            else "${send.detail} · send -> $tapped",
-        )
-    }
-
-    private fun requestContactsPermissionOnce() {
-        if (askedContacts) return
-        askedContacts = true
-        runOnUiThread {
-            requestPermissions(arrayOf(Manifest.permission.READ_CONTACTS), REQUEST_CONTACTS)
+    private fun finishWithReply(outcome: Outcome) {
+        if (outcome.log.isNotEmpty()) log(outcome.log)
+        outcome.toast?.let { Toast.makeText(this, it, Toast.LENGTH_SHORT).show() }
+        val message = outcome.message?.takeIf { it.isNotBlank() }
+        var spoke = false
+        if (message != null) {
+            addBubble(LABEL_MADDY, message)
+            spoke = speak(message)
         }
-    }
-
-    private fun toggleTile(labels: List<String>, service: MaddyAccessibilityService?): String {
-        if (service == null) return SERVICE_DISABLED
-        val result = labels.firstOrNull { service.toggleQuickSettingTile(it) }
-        val report = MaddyAccessibilityService.lastToggleReport
-        runOnUiThread { toggleText.text = "Last toggle · $report" }
-        return if (result != null) {
-            "\"$result\" -> true · $report"
-        } else {
-            "\"${labels.first()}\" -> false · $report"
+        if (wakeSessionActive) {
+            if (voiceReplyOn && spoke) {
+                awaitingReplySpeech = true
+            } else {
+                finishWakeSession()
+            }
         }
-    }
-    private fun refreshStatus() {
-        val enabled = isServiceEnabled()
-        val color = getColor(if (enabled) R.color.accent else R.color.danger)
-        statusDot.setTextColor(color)
-        statusText.setTextColor(color)
-        statusText.text = if (enabled) "Accessibility · ENABLED" else "Accessibility · DISABLED"
-    }
-
-    private fun isServiceEnabled(): Boolean {
-        if (MaddyAccessibilityService.instance != null) return true
-        val enabled = Settings.Secure.getString(
-            contentResolver,
-            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
-        ) ?: return false
-        val component = ComponentName(this, MaddyAccessibilityService::class.java).flattenToString()
-        return enabled.split(':').any { it.equals(component, ignoreCase = true) }
-    }
-
-    private fun startHealthPolling() {
-        healthTick?.cancel(false)
-        healthTick = health.scheduleWithFixedDelay({ refreshServerStatus() }, 0L, 5L, TimeUnit.SECONDS)
-    }
-
-    private fun refreshServerStatus() {
-        val online = runCatching { MaddyBridge.checkServer() }.getOrDefault(false)
-        main.post { showServerOnline(online) }
-    }
-
-    private fun showServerOnline(online: Boolean) {
-        val color = getColor(if (online) R.color.accent else R.color.danger)
-        serverDot.setTextColor(color)
-        serverText.setTextColor(color)
-        serverText.text = if (online) "llama-server · ONLINE" else "llama-server · OFFLINE"
     }
 
     // -----------------------------------------------------------------------
-    // Phase 1 proofs (unchanged).
+    // Non-accessibility debug quick actions.
     // -----------------------------------------------------------------------
-
-    private fun openAccessibilitySettings() {
-        val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        runCatching { startActivity(intent) }
-            .onFailure { log("Could not open accessibility settings.") }
-    }
-
-    private fun testTapCenter() {
-        val service = MaddyAccessibilityService.instance ?: return log("Service is not enabled.")
-        val metrics = resources.displayMetrics
-        val x = metrics.widthPixels / 2f
-        val y = metrics.heightPixels / 2f
-        log("Tap at (${x.toInt()}, ${y.toInt()}) in 2s…")
-        main.postDelayed({
-            log("tap() -> ${service.tap(x, y)}")
-        }, 2_000L)
-    }
 
     private fun toggleTorch() {
         val next = !torchOn.get()
@@ -1331,23 +1188,9 @@ class MainActivity : Activity() {
         log("Torch ${if (next) "ON" else "OFF"} -> $ok")
     }
 
-    private fun toggleQuickTile(label: String) {
-        val service = MaddyAccessibilityService.instance ?: return log("Service is not enabled.")
-        log("Toggling '$label' via settings…")
-        Thread {
-            val ok = service.toggleQuickSettingTile(label)
-            runOnUiThread {
-                toggleText.text = "Last toggle · ${MaddyAccessibilityService.lastToggleReport}"
-                log("'$label' -> $ok · ${MaddyAccessibilityService.lastToggleReport}")
-            }
-        }.start()
-    }
-
-    private fun dumpScreen() {
-        val service = MaddyAccessibilityService.instance ?: return log("Service is not enabled.")
-        val json = service.dumpScreen()
-        dumpView.text = json
-        log("Dumped ${json.length} chars.")
+    private fun openSettingsSection(section: String) {
+        val ok = actions.openSettingsPanel(section)
+        log("Open settings '$section' -> $ok")
     }
 
     private fun log(message: String) {
@@ -1359,7 +1202,8 @@ class MainActivity : Activity() {
 
     private companion object {
         const val TAG = "MaddyControl"
-        const val SERVICE_DISABLED = "Accessibility service is not enabled."
+        const val NO_MATCH_MESSAGE = "No matching tool"
+        const val CHAT_COMING_SOON = "Maddy Chat mode coming in Phase 3"
 
         const val PREFS = "maddy_prefs"
         const val KEY_VOICE_REPLY = "voice_reply"
@@ -1367,7 +1211,6 @@ class MainActivity : Activity() {
         const val UTTERANCE_ID = "maddy-reply"
 
         const val REQUEST_AUDIO = 101
-        const val REQUEST_CONTACTS = 102
         const val REQUEST_WAKE_WORD = 103
 
         const val LABEL_YOU = "You"
@@ -1381,8 +1224,5 @@ class MainActivity : Activity() {
 
         /** Longest a single dictation may run before the mic resets. */
         const val LISTEN_TIMEOUT_MS = 15_000L
-
-        /** ColorOS settle gap between chained Settings-panel toggles. */
-        const val TOGGLE_SEQUENCE_GAP_MS = 900L
     }
 }

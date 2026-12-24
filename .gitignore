@@ -8,6 +8,10 @@ local.properties
 app/src/main/assets/melspectrogram.onnx
 app/src/main/assets/embedding_model.onnx
 
+# Cactus Needle 3 engine & model weights (downloaded by CI)
+cactus_android/
+app/src/main/assets/needle3.cact
+
 # Rust
 rust/target/
 # cargo-ndk output; CI (and `cargo ndk`) regenerate these from rust/

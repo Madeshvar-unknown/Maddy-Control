@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 env:
-  NDK_VERSION: 27.2.12479018
+  NDK_VERSION: 28.2.13676358
 
 jobs:
   build:
@@ -34,6 +34,23 @@ jobs:
           yes | sdkmanager --licenses > /dev/null || true
           sdkmanager --install "platforms;android-35" "build-tools;36.0.0" "ndk;$NDK_VERSION"
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build Cactus Needle 3 (android-arm64)
+        run: |
+          pip install cactus-compute
+          cactus build --platform android-arm64 --out cactus_android
+          test -f cactus_android/libcactus.a
+          test -f cactus_android/cactus.h
+          test -f cactus_android/needle3.cact
+          ls -lh cactus_android
+          mkdir -p app/src/main/assets
+          cp cactus_android/needle3.cact app/src/main/assets/needle3.cact
+          ls -lh app/src/main/assets/needle3.cact
+
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -45,8 +62,9 @@ jobs:
       - name: Build Rust core (arm64-v8a)
         working-directory: rust
         run: |
-            export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
-            cargo ndk -t arm64-v8a -o ../app/src/main/jniLibs build --release
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION"
+          export CACTUS_ANDROID_DIR="$GITHUB_WORKSPACE/cactus_android"
+          cargo ndk -t arm64-v8a -p 26 -o ../app/src/main/jniLibs build --release
 
       - name: Make gradlew executable
         run: chmod +x gradlew

@@ -1,6 +1,6 @@
 [package]
 name = "maddy_core"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 publish = false
 
@@ -9,13 +9,11 @@ name = "maddy_core"
 crate-type = ["cdylib"]
 
 [dependencies]
-# JNI glue for MaddyBridge.kt.
+# JNI glue for NeedleRouter.kt.
 jni = "0.21"
-# JSON in, JSON out.
+# JSON schema and structured tool-call envelopes.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# Plain HTTP to 127.0.0.1 only: TLS is disabled so no OpenSSL / rustls on Android.
-ureq = { version = "2", default-features = false }
 
 [profile.release]
 lto = true
