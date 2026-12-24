@@ -30,11 +30,15 @@ to `cactus_load`.
 ### Tools
 
 - `open_app(app_name: String)`
-- `find_duplicates(folder: String = "Downloads")`
-- `organize_files(folder: String = "Downloads")`
-- `open_pdf(query: String)`
+- `find_duplicates(folder: String = "Downloads")` — Rust `blake3` staged scan (size → 4 KB pre-hash → full hash); Kotlin shows a checkbox preview and only deletes files the user selects.
+- `organize_files(folder: String = "Downloads")` — Rust organizer moves loose files into `Documents/`, `Images/`, `Videos/`, `Archives/`, and `APKs/`.
+- `open_pdf(query: String)` — Rust SQLite FTS5 index in `filesDir/pdf_index.db` (`filename` + parent folder path); opens the best match through `FileProvider` + `ACTION_VIEW` (`application/pdf`).
 - `open_settings(section: String, action: String = "open")` (`developer`, `usb_debugging`, `wifi`, `bluetooth`, `display`)
+  - `wifi` uses `Settings.Panel.ACTION_WIFI` on Android 10+.
+  - `usb_debugging` with `on` / `off` writes `Settings.Global.ADB_ENABLED` directly when `WRITE_SECURE_SETTINGS` is granted (for example via `adb shell pm grant com.maddy.control android.permission.WRITE_SECURE_SETTINGS`), otherwise it opens Developer Options directly. No Accessibility Service is used.
 - `wake_maddy_chat(prompt: String)` (stubbed: shows `"Maddy Chat mode coming in Phase 3"`)
+
+`MANAGE_EXTERNAL_STORAGE` ("All files access") is checked and prompted on launch and before any file tool runs. On first use, `open_pdf` builds the PDF FTS5 index and refreshes it once when a query misses.
 
 ### Confidence gating
 
@@ -47,7 +51,9 @@ to `cactus_load`.
 - `app/src/main/java/com/maddy/control/MainActivity.kt` — chat UI, wake-word toggle, `SpeechRecognizer`, TTS, confirmation dialog, and tool dispatch.
 - `app/src/main/java/com/maddy/control/NeedleRouter.kt` — first-launch asset extraction to `filesDir` and JNI bridge to `libmaddy_core.so`.
 - `app/src/main/java/com/maddy/control/WakeWordService.kt` — offline `"Hey Maddy"` wake-word foreground service (`openWakeWord` ONNX).
-- `app/src/main/java/com/maddy/control/DeviceActions.kt` — app launcher, Settings intents, flashlight, PDF search, and duplicate/organize scans.
+- `app/src/main/java/com/maddy/control/DeviceActions.kt` — app launcher, Settings intents/direct USB toggle, flashlight, FileProvider PDF open, and native duplicate/organize wrapper.
 - `rust/build.rs` — links `cactus_android/libcactus.a`, `libc++_static`, and `libc++abi` for `aarch64-linux-android`.
 - `rust/src/needle.rs` — Cactus 4.x C FFI, read-only `mmap`, tool schemas, confidence gating, and unit tests.
+- `rust/src/file_tools.rs` — staged `blake3` duplicate finder and loose-file organizer.
+- `rust/src/pdf.rs` — SQLite FTS5 PDF index/query ("Bring Me This PDF").
 - `rust/src/lib.rs` — JNI exports for `NeedleRouter`.

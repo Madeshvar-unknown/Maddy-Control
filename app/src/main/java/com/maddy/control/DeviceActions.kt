@@ -1,6 +1,6 @@
 package com.maddy.control
 
-import android.content.ContentUris
+import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -11,12 +11,10 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.ContactsContract
-import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Log
+import androidx.core.content.FileProvider
 import java.io.File
-import java.io.FileInputStream
-import java.security.MessageDigest
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -33,6 +31,20 @@ class DeviceActions(context: Context) {
 
     /** Result of file-tool actions (`find_duplicates`, `organize_files`, `open_pdf`). */
     data class ActionReport(val ok: Boolean, val log: String, val message: String)
+
+    /** Duplicate scan report plus the native groups when a deletion preview is needed. */
+    data class DuplicateSearch(
+        val report: ActionReport,
+        val scan: NeedleRouter.DuplicateScan?,
+    )
+
+    /** Result of `open_settings(section, action)`. */
+    data class SettingsReport(
+        val ok: Boolean,
+        val direct: Boolean,
+        val method: String,
+        val message: String,
+    )
 
     fun launchApp(packageName: String): Boolean {
         val intent = appContext.packageManager.getLaunchIntentForPackage(packageName) ?: return false
@@ -257,26 +269,139 @@ class DeviceActions(context: Context) {
      * Opens a settings surface for [type]: "developer", "usb_debugging", "wifi",
      * "internet", "bluetooth", "display", "volume", or the main Settings app.
      */
-    fun openSettingsPanel(type: String): Boolean {
-        val normalized = type.trim().lowercase(Locale.US).replace('-', '_').replace(' ', '_')
-        val actions = when (normalized) {
-            "developer", "developer_options", "usb_debugging", "usb" ->
-                listOf(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS, Settings.ACTION_SETTINGS)
-            "wifi", "wi_fi", "wireless" -> listOf(Settings.ACTION_WIFI_SETTINGS)
-            "internet" -> buildList {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    add(Settings.Panel.ACTION_INTERNET_CONNECTIVITY)
+    fun openSettingsPanel(type: String): Boolean = openSettings(type, "open").ok
+
+    /**
+     * Performs `open_settings(section, action)` without any Accessibility Service.
+     *
+     * `usb_debugging` with action `on`/`off`/`toggle` writes [Settings.Global.ADB_ENABLED]
+     * directly when the app holds WRITE_SECURE_SETTINGS; otherwise it opens Developer
+     * Options directly for a manual toggle.
+     */
+    fun openSettings(section: String, action: String = "open"): SettingsReport {
+        val normalizedSection = normalizeSettingsSection(section)
+        val normalizedAction = normalizeSettingsAction(action)
+
+        if (normalizedSection == "usb_debugging" &&
+            normalizedAction in setOf("on", "off", "toggle")
+        ) {
+            if (hasWriteSecureSettings()) {
+                val current = runCatching {
+                    Settings.Global.getInt(
+                        appContext.contentResolver,
+                        Settings.Global.ADB_ENABLED,
+                        0,
+                    )
+                }.getOrDefault(0)
+                val target = when (normalizedAction) {
+                    "on" -> 1
+                    "off" -> 0
+                    else -> if (current == 0) 1 else 0
                 }
-                add(Settings.ACTION_WIFI_SETTINGS)
+                val written = runCatching {
+                    Settings.Global.putInt(
+                        appContext.contentResolver,
+                        Settings.Global.ADB_ENABLED,
+                        target,
+                    )
+                }.getOrDefault(false)
+                if (written) {
+                    val state = if (target == 1) "enabled" else "disabled"
+                    return SettingsReport(
+                        ok = true,
+                        direct = true,
+                        method = "direct",
+                        message = "USB debugging $state.",
+                    )
+                }
             }
-            "bluetooth" -> listOf(Settings.ACTION_BLUETOOTH_SETTINGS)
-            "display", "screen" -> listOf(Settings.ACTION_DISPLAY_SETTINGS)
-            "volume", "sound", "audio" -> listOf(Settings.ACTION_SOUND_SETTINGS)
-            else -> listOf(Settings.ACTION_SETTINGS)
+
+            val opened = openSettingsIntent(normalizedSection)
+            val message = if (opened) {
+                "Opening Developer options (USB debugging). Grant WRITE_SECURE_SETTINGS via ADB to toggle it directly."
+            } else {
+                "Couldn't open Developer options."
+            }
+            return SettingsReport(
+                ok = opened,
+                direct = false,
+                method = if (opened) "intent" else "error",
+                message = message,
+            )
         }
 
-        for (action in actions) {
-            val intent = Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val opened = openSettingsIntent(normalizedSection)
+        val label = settingsLabel(normalizedSection)
+        return SettingsReport(
+            ok = opened,
+            direct = false,
+            method = if (opened) "intent" else "error",
+            message = if (opened) "Opening $label." else "Couldn't open $label.",
+        )
+    }
+
+    private fun hasWriteSecureSettings(): Boolean =
+        appContext.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun normalizeSettingsSection(section: String): String =
+        when (val normalized = section.trim().lowercase(Locale.US).replace('-', '_').replace(' ', '_')) {
+            "developer", "developer_options" -> "developer"
+            "usb_debugging", "usb", "adb" -> "usb_debugging"
+            "wifi", "wi_fi", "wireless" -> "wifi"
+            "internet" -> "internet"
+            "bluetooth", "bt" -> "bluetooth"
+            "display", "screen" -> "display"
+            "volume", "sound", "audio" -> "volume"
+            else -> normalized.ifEmpty { "settings" }
+        }
+
+    private fun normalizeSettingsAction(action: String): String =
+        when (action.trim().lowercase(Locale.US)) {
+            "on", "enable", "enabled", "true", "1" -> "on"
+            "off", "disable", "disabled", "false", "0" -> "off"
+            "toggle", "switch" -> "toggle"
+            else -> "open"
+        }
+
+    private fun settingsLabel(section: String): String = when (section) {
+        "developer" -> "Developer options"
+        "usb_debugging" -> "Developer options (USB debugging)"
+        "wifi" -> "Wi-Fi settings"
+        "internet" -> "Internet panel"
+        "bluetooth" -> "Bluetooth settings"
+        "display" -> "Display settings"
+        "volume" -> "Sound settings"
+        else -> "Settings"
+    }
+
+    private fun openSettingsIntent(section: String): Boolean {
+        val intents = when (section) {
+            "developer", "usb_debugging" -> listOf(
+                Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS),
+                Intent(Settings.ACTION_SETTINGS),
+            )
+            "wifi" -> buildList {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    add(Intent(Settings.Panel.ACTION_WIFI))
+                }
+                add(Intent(Settings.ACTION_WIFI_SETTINGS))
+            }
+            "internet" -> buildList {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    add(Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY))
+                    add(Intent(Settings.Panel.ACTION_WIFI))
+                }
+                add(Intent(Settings.ACTION_WIFI_SETTINGS))
+            }
+            "bluetooth" -> listOf(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+            "display" -> listOf(Intent(Settings.ACTION_DISPLAY_SETTINGS))
+            "volume" -> listOf(Intent(Settings.ACTION_SOUND_SETTINGS))
+            else -> listOf(Intent(Settings.ACTION_SETTINGS))
+        }
+
+        for (intent in intents) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             val started = runCatching { appContext.startActivity(intent) }.isSuccess
             if (started) return true
         }
@@ -284,114 +409,171 @@ class DeviceActions(context: Context) {
     }
 
     // -----------------------------------------------------------------------
-    // Needle 3 file tools (safe, non-destructive scoped-storage checks).
+    // Needle 3 file tools: native Rust scanners + FileProvider PDF viewer.
     // -----------------------------------------------------------------------
 
-    /** Scans [folder] for duplicate files by size and SHA-256 when readable. */
-    fun findDuplicates(folder: String = "Downloads"): ActionReport {
+    /** True when the app can read/write shared storage for the file tools. */
+    fun hasStorageAccess(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            appContext.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+                PackageManager.PERMISSION_GRANTED
+        }
+
+    /**
+     * Scans [folder] with the Rust blake3 duplicate finder. Never deletes files;
+     * when duplicates exist the returned [DuplicateSearch.scan] drives a checkbox
+     * preview dialog in Kotlin.
+     */
+    fun findDuplicates(folder: String = "Downloads"): DuplicateSearch {
         val targetName = folder.trim().ifEmpty { "Downloads" }
-        val dir = resolveFolder(targetName)
-        if (!dir.exists() || !dir.isDirectory) {
-            return ActionReport(
-                ok = false,
-                log = "find_duplicates($targetName): folder not found",
-                message = "I couldn't find the $targetName folder.",
-            )
-        }
-        val rootEntries = runCatching { dir.listFiles() }.getOrNull()
-        if (rootEntries == null) {
-            return ActionReport(
-                ok = false,
-                log = "find_duplicates($targetName): storage permission required",
-                message = "Storage access is needed to scan $targetName for duplicates.",
+        if (!hasStorageAccess()) {
+            return DuplicateSearch(
+                ActionReport(
+                    ok = false,
+                    log = "find_duplicates($targetName): MANAGE_EXTERNAL_STORAGE not granted",
+                    message = "All files access is needed to scan $targetName for duplicates.",
+                ),
+                scan = null,
             )
         }
 
-        val bySize = HashMap<Long, MutableList<File>>()
-        var scanned = 0
-        val stack = ArrayDeque<File>()
-        rootEntries.forEach(stack::addLast)
-        while (stack.isNotEmpty() && scanned < MAX_SCAN_FILES) {
-            val file = stack.removeFirst()
-            if (file.isDirectory) {
-                runCatching { file.listFiles() }.getOrNull()?.forEach(stack::addLast)
-            } else if (file.isFile) {
-                scanned += 1
-                val size = file.length()
-                if (size > 0L) bySize.getOrPut(size) { mutableListOf() }.add(file)
+        val scan = NeedleRouter.findDuplicates(targetName)
+        if (!scan.ok) {
+            val error = scan.error ?: "scan failed"
+            val message = if (error.contains("not found", ignoreCase = true)) {
+                "I couldn't find the $targetName folder."
+            } else {
+                "Duplicate scan failed: $error"
             }
+            return DuplicateSearch(
+                ActionReport(
+                    ok = false,
+                    log = "find_duplicates($targetName): $error",
+                    message = message,
+                ),
+                scan = null,
+            )
+        }
+        if (scan.groups.isEmpty()) {
+            return DuplicateSearch(
+                ActionReport(
+                    ok = true,
+                    log = "find_duplicates($targetName): scanned ${scan.scanned} files · 0 groups",
+                    message = "Scanned ${scan.scanned} files in $targetName — no duplicates found.",
+                ),
+                scan = null,
+            )
         }
 
-        val byHash = HashMap<String, MutableList<File>>()
-        for ((_, candidates) in bySize) {
-            if (candidates.size < 2) continue
-            for (file in candidates) {
-                val hash = sha256Of(file) ?: continue
-                byHash.getOrPut(hash) { mutableListOf() }.add(file)
-            }
-        }
-
-        val dupGroups = byHash.values.filter { it.size >= 2 }
-        if (dupGroups.isEmpty()) {
-            return ActionReport(
+        val extraFiles = scan.groups.sumOf { it.paths.size - 1 }
+        val folderLabel = File(scan.folder).name.ifBlank { targetName }
+        return DuplicateSearch(
+            ActionReport(
                 ok = true,
-                log = "find_duplicates($targetName): scanned $scanned files · 0 groups",
-                message = "Scanned $scanned files in $targetName — no duplicates found.",
-            )
-        }
-
-        val extraFiles = dupGroups.sumOf { it.size - 1 }
-        val sample = dupGroups.take(3).joinToString(", ") { group -> group.first().name }
-        return ActionReport(
-            ok = true,
-            log = "find_duplicates($targetName): ${dupGroups.size} groups ($extraFiles extras)",
-            message = "Found ${dupGroups.size} duplicate group(s) ($extraFiles extra file(s)) in $targetName: $sample.",
+                log = "find_duplicates($targetName): ${scan.groups.size} groups ($extraFiles extras) via blake3",
+                message = "Found ${scan.groups.size} duplicate group(s) ($extraFiles extra file(s)) in $folderLabel. Select files to delete.",
+            ),
+            scan = scan,
         )
     }
 
-    /** Previews how files in [folder] would be grouped by file type without moving them. */
+    /** Moves loose files in [folder] into Documents/, Images/, Videos/, Archives/, APKs/. */
     fun organizeFiles(folder: String = "Downloads"): ActionReport {
         val targetName = folder.trim().ifEmpty { "Downloads" }
-        val dir = resolveFolder(targetName)
-        if (!dir.exists() || !dir.isDirectory) {
+        if (!hasStorageAccess()) {
             return ActionReport(
                 ok = false,
-                log = "organize_files($targetName): folder not found",
-                message = "I couldn't find the $targetName folder.",
-            )
-        }
-        val files = runCatching { dir.listFiles()?.filter { it.isFile } }.getOrNull()
-        if (files == null) {
-            return ActionReport(
-                ok = false,
-                log = "organize_files($targetName): storage permission required",
-                message = "Storage access is needed to organize $targetName.",
-            )
-        }
-        if (files.isEmpty()) {
-            return ActionReport(
-                ok = true,
-                log = "organize_files($targetName): 0 top-level files",
-                message = "No loose files to organize in $targetName.",
+                log = "organize_files($targetName): MANAGE_EXTERNAL_STORAGE not granted",
+                message = "All files access is needed to organize $targetName.",
             )
         }
 
-        val counts = linkedMapOf<String, Int>()
-        for (file in files) {
-            val bucket = categoryFor(file.extension.lowercase(Locale.US))
-            counts[bucket] = (counts[bucket] ?: 0) + 1
+        val result = NeedleRouter.organizeFiles(targetName)
+        if (!result.ok) {
+            val error = result.error ?: "organize failed"
+            val message = if (error.contains("not found", ignoreCase = true)) {
+                "I couldn't find the $targetName folder."
+            } else {
+                "Couldn't organize $targetName: $error"
+            }
+            return ActionReport(
+                ok = false,
+                log = "organize_files($targetName): $error",
+                message = message,
+            )
         }
-        val summary = counts.entries.joinToString(", ") { (bucket, count) -> "$bucket ($count)" }
+
+        val folderLabel = File(result.folder).name.ifBlank { targetName }
+        if (result.moved == 0) {
+            val note = if (result.skipped > 0) " (${result.skipped} could not be moved)" else ""
+            return ActionReport(
+                ok = true,
+                log = "organize_files($targetName): 0 moved · ${result.skipped} skipped",
+                message = "No loose files to organize in $folderLabel$note.",
+            )
+        }
+
+        val summary = result.counts.entries.joinToString(", ") { (bucket, count) -> "$bucket ($count)" }
+        val skipNote = if (result.skipped > 0) " ${result.skipped} file(s) could not be moved." else ""
         return ActionReport(
             ok = true,
-            log = "organize_files($targetName): preview ${files.size} files -> $summary",
-            message = "Ready to organize ${files.size} file(s) in $targetName into: $summary. No files were moved yet.",
+            log = "organize_files($targetName): moved ${result.moved}, skipped ${result.skipped} -> $summary",
+            message = "Organized ${result.moved} file(s) in $folderLabel: $summary.$skipNote",
         )
     }
 
-    /** Finds a PDF matching [query] via MediaStore and opens it in the default viewer. */
+    /** Deletes only the user-selected duplicate paths returned by the native scan. */
+    fun deleteFiles(paths: List<String>): ActionReport {
+        if (paths.isEmpty()) {
+            return ActionReport(
+                ok = false,
+                log = "delete_files: nothing selected",
+                message = "No files were selected.",
+            )
+        }
+        if (!hasStorageAccess()) {
+            return ActionReport(
+                ok = false,
+                log = "delete_files: MANAGE_EXTERNAL_STORAGE not granted",
+                message = "All files access is needed to delete selected files.",
+            )
+        }
+
+        val root = runCatching { Environment.getExternalStorageDirectory().canonicalFile }.getOrNull()
+        var deleted = 0
+        var failed = 0
+        for (path in paths.distinct()) {
+            val file = File(path)
+            val canonical = runCatching { file.canonicalFile }.getOrNull()
+            if (root == null || canonical == null ||
+                !canonical.path.startsWith(root.path + File.separator) ||
+                !canonical.isFile
+            ) {
+                failed += 1
+                continue
+            }
+            if (canonical.delete()) deleted += 1 else failed += 1
+        }
+
+        val message = buildString {
+            append("Deleted $deleted file(s).")
+            if (failed > 0) append(" $failed file(s) could not be deleted.")
+        }
+        return ActionReport(
+            ok = deleted > 0 && failed == 0,
+            log = "delete_files: deleted $deleted · failed $failed",
+            message = message,
+        )
+    }
+
+    /**
+     * Searches the SQLite FTS5 PDF index for [query] and opens the best match
+     * through FileProvider + ACTION_VIEW (`application/pdf`).
+     */
     fun openPdf(query: String): ActionReport {
-        val wanted = query.trim().trim('"', '\'')
+        val wanted = query.trim().trim('"', '\'').trim()
         if (wanted.isEmpty()) {
             return ActionReport(
                 ok = false,
@@ -399,127 +581,101 @@ class DeviceActions(context: Context) {
                 message = "Tell me which PDF to open.",
             )
         }
-
-        val collection = MediaStore.Files.getContentUri("external")
-        val projection = arrayOf(
-            MediaStore.Files.FileColumns._ID,
-            MediaStore.Files.FileColumns.DISPLAY_NAME,
-        )
-        val selection = "${MediaStore.Files.FileColumns.MIME_TYPE} = ?"
-        val selectionArgs = arrayOf("application/pdf")
-        val sortOrder = "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC"
-
-        var matchedId: Long? = null
-        var matchedName: String? = null
-        val terms = wanted.lowercase(Locale.US).split(Regex("\\s+")).filter { it.isNotEmpty() }
-
-        val queryResult = runCatching {
-            appContext.contentResolver.query(
-                collection,
-                projection,
-                selection,
-                selectionArgs,
-                sortOrder,
-            )?.use { cursor ->
-                val idIndex = cursor.getColumnIndex(MediaStore.Files.FileColumns._ID)
-                val nameIndex = cursor.getColumnIndex(MediaStore.Files.FileColumns.DISPLAY_NAME)
-                if (idIndex < 0 || nameIndex < 0) return@use
-                while (cursor.moveToNext()) {
-                    val displayName = cursor.getString(nameIndex).orEmpty()
-                    val lower = displayName.lowercase(Locale.US)
-                    if (lower.contains(wanted.lowercase(Locale.US)) ||
-                        terms.all { lower.contains(it) }
-                    ) {
-                        matchedId = cursor.getLong(idIndex)
-                        matchedName = displayName
-                        break
-                    }
-                }
-            }
-        }
-
-        if (queryResult.isFailure) {
+        if (!hasStorageAccess()) {
             return ActionReport(
                 ok = false,
-                log = "open_pdf($wanted): query failed · ${queryResult.exceptionOrNull()?.message}",
-                message = "Couldn't search PDFs — storage permission may be required.",
+                log = "open_pdf($wanted): MANAGE_EXTERNAL_STORAGE not granted",
+                message = "All files access is needed to search your PDFs.",
             )
         }
 
-        val id = matchedId ?: return ActionReport(
-            ok = false,
-            log = "open_pdf($wanted): no match",
-            message = "I couldn't find a PDF matching \"$wanted\".",
-        )
-
-        val uri = ContentUris.withAppendedId(collection, id)
-        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/pdf")
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val dbFile = NeedleRouter.getPdfIndexFile(appContext)
+        if (!dbFile.isFile || dbFile.length() == 0L) {
+            val index = NeedleRouter.indexPdfsAt(dbFile.absolutePath)
+            if (!index.ok) {
+                val error = index.error ?: "index failed"
+                return ActionReport(
+                    ok = false,
+                    log = "open_pdf($wanted): PDF index failed · $error",
+                    message = "Couldn't index PDFs: $error",
+                )
+            }
         }
-        val opened = runCatching { appContext.startActivity(viewIntent) }.isSuccess
-        val label = matchedName?.ifBlank { "$wanted.pdf" } ?: "$wanted.pdf"
-        return if (opened) {
+
+        val dbPath = dbFile.absolutePath
+        var match = NeedleRouter.openPdfAt(dbPath, wanted)
+        if (!match.ok) {
+            val error = match.error ?: "search failed"
+            return ActionReport(
+                ok = false,
+                log = "open_pdf($wanted): search failed · $error",
+                message = "Couldn't search PDFs: $error",
+            )
+        }
+        if (!match.found) {
+            // Rebuild once so newly added PDFs are found and deleted ones are dropped.
+            val refreshed = NeedleRouter.indexPdfsAt(dbPath)
+            if (!refreshed.ok) {
+                val error = refreshed.error ?: "index refresh failed"
+                return ActionReport(
+                    ok = false,
+                    log = "open_pdf($wanted): index refresh failed · $error",
+                    message = "Couldn't refresh the PDF index: $error",
+                )
+            }
+            match = NeedleRouter.openPdfAt(dbPath, wanted)
+        }
+
+        val path = match.path
+        if (!match.ok || !match.found || path.isNullOrBlank()) {
+            return ActionReport(
+                ok = false,
+                log = "open_pdf($wanted): no match",
+                message = "I couldn't find a PDF matching \"$wanted\".",
+            )
+        }
+
+        val label = match.filename?.takeIf { it.isNotBlank() }
+            ?: File(path).name.ifBlank { "$wanted.pdf" }
+        return if (openPdfWithFileProvider(path)) {
             ActionReport(
                 ok = true,
-                log = "open_pdf($wanted) -> $label",
+                log = "open_pdf($wanted) -> $path",
                 message = "Opening $label.",
             )
         } else {
             ActionReport(
                 ok = false,
-                log = "open_pdf($wanted): no PDF viewer for $label",
+                log = "open_pdf($wanted): no PDF viewer for $path",
                 message = "Found $label, but no PDF viewer could open it.",
             )
         }
     }
 
-    @Suppress("DEPRECATION")
-    private fun resolveFolder(name: String): File {
-        val dirType = when (name.trim().lowercase(Locale.US)) {
-            "download", "downloads" -> Environment.DIRECTORY_DOWNLOADS
-            "document", "documents", "docs" -> Environment.DIRECTORY_DOCUMENTS
-            "picture", "pictures", "photos" -> Environment.DIRECTORY_PICTURES
-            "dcim", "camera" -> Environment.DIRECTORY_DCIM
-            "music", "audio" -> Environment.DIRECTORY_MUSIC
-            "movie", "movies", "video", "videos" -> Environment.DIRECTORY_MOVIES
-            else -> null
-        }
-        return if (dirType != null) {
-            Environment.getExternalStoragePublicDirectory(dirType)
-        } else {
-            File(Environment.getExternalStorageDirectory(), name.trim())
-        }
-    }
-
-    private fun sha256Of(file: File): String? = runCatching {
-        val digest = MessageDigest.getInstance("SHA-256")
-        FileInputStream(file).use { input ->
-            val buffer = ByteArray(64 * 1024)
-            while (true) {
-                val read = input.read(buffer)
-                if (read <= 0) break
-                digest.update(buffer, 0, read)
+    private fun openPdfWithFileProvider(path: String): Boolean {
+        val file = File(path)
+        if (!file.isFile) return false
+        return runCatching {
+            val uri = FileProvider.getUriForFile(
+                appContext,
+                "${appContext.packageName}.fileprovider",
+                file,
+            )
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/pdf")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
             }
+            appContext.startActivity(intent)
+            true
+        }.getOrElse { error ->
+            Log.w(TAG, "PDF open failed: ${error.message}")
+            false
         }
-        digest.digest().joinToString("") { "%02x".format(it) }
-    }.getOrNull()
-
-    private fun categoryFor(ext: String): String = when (ext) {
-        "pdf" -> "PDFs"
-        "jpg", "jpeg", "png", "webp", "gif", "heic", "bmp" -> "Images"
-        "mp4", "mkv", "mov", "avi", "webm" -> "Videos"
-        "mp3", "wav", "m4a", "flac", "ogg", "aac" -> "Audio"
-        "doc", "docx", "txt", "md", "rtf", "xls", "xlsx", "csv", "ppt", "pptx" -> "Documents"
-        "zip", "rar", "7z", "tar", "gz" -> "Archives"
-        "apk", "xapk", "apks" -> "APKs"
-        else -> "Other"
     }
 
     private companion object {
         const val TAG = "MaddyControl"
         const val WHATSAPP_PACKAGE = "com.whatsapp"
-        const val MAX_SCAN_FILES = 5_000
 
         /** Common names and STT typos mapped to a display label. */
         val QUICK_ALIASES: Map<String, String> = mapOf(

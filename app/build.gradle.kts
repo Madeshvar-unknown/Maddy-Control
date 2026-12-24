@@ -42,6 +42,9 @@ android {
 }
 
 dependencies {
+    // FileProvider for opening indexed PDFs through content:// URIs.
+    implementation("androidx.core:core:1.15.0")
+
     // Offline "Hey Maddy" wake word (openWakeWord ONNX models, arm64-v8a native runtime).
     // Models live in app/src/main/assets/ (melspectrogram.onnx, embedding_model.onnx, and
     // needle3.cact are fetched at build time by CI; hey_maddy.onnx is provided locally).

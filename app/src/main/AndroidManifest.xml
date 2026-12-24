@@ -21,6 +21,16 @@
     <!-- Needed to launch arbitrary installed apps by package name. Sideload only. -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
 
+    <!-- Phase 2 Part 2: file organizer, duplicate finder and PDF search. -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <!-- Legacy shared-storage write for API 26-29 (API 30+ uses All files access). -->
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="29" />
+    <!-- Optional: grant via `adb shell pm grant com.maddy.control android.permission.WRITE_SECURE_SETTINGS`
+         to toggle USB debugging directly without any Accessibility Service. -->
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
+
     <uses-feature
         android:name="android.hardware.camera"
         android:required="false" />
@@ -33,6 +43,10 @@
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="content" android:mimeType="application/pdf" />
         </intent>
     </queries>
 
@@ -55,6 +69,16 @@
             android:name=".WakeWordService"
             android:foregroundServiceType="microphone"
             android:exported="false" />
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 
 </manifest>

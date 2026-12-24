@@ -18,6 +18,7 @@ object NeedleRouter {
 
     private const val TAG = "MaddyNeedle"
     const val MODEL_ASSET = "needle3.cact"
+    const val PDF_INDEX_FILE = "pdf_index.db"
     private const val TEMP_MODEL_NAME = "needle3.cact.tmp"
     private const val COPY_BUFFER_BYTES = 64 * 1024
 
@@ -61,6 +62,51 @@ object NeedleRouter {
         val error: String? = null,
     )
 
+    data class DuplicateGroup(
+        val size: Long,
+        val hash: String,
+        val paths: List<String>,
+    )
+
+    data class DuplicateScan(
+        val ok: Boolean,
+        val folder: String,
+        val scanned: Int,
+        val groups: List<DuplicateGroup>,
+        val error: String? = null,
+    )
+
+    data class MovedFile(
+        val from: String,
+        val to: String,
+        val bucket: String,
+    )
+
+    data class OrganizeResult(
+        val ok: Boolean,
+        val folder: String,
+        val moved: Int,
+        val skipped: Int,
+        val counts: Map<String, Int>,
+        val movedFiles: List<MovedFile>,
+        val error: String? = null,
+    )
+
+    data class PdfIndexResult(
+        val ok: Boolean,
+        val indexed: Int,
+        val error: String? = null,
+    )
+
+    data class PdfOpenResult(
+        val ok: Boolean,
+        val found: Boolean,
+        val path: String? = null,
+        val filename: String? = null,
+        val folder: String? = null,
+        val error: String? = null,
+    )
+
     private val nativeLoadError: String?
     private val nativeLoaded: Boolean
 
@@ -79,8 +125,109 @@ object NeedleRouter {
     private external fun nativeRoute(command: String): String
     private external fun nativeIsReady(): Boolean
     private external fun nativeToolSchemas(): String
+    private external fun nativeFindDuplicates(folder: String): String
+    private external fun nativeOrganizeFiles(folder: String): String
+    private external fun nativeIndexPdfs(dbPath: String): String
+    private external fun nativeOpenPdf(dbPath: String, query: String): String
 
     fun getModelFile(context: Context): File = File(context.applicationContext.filesDir, MODEL_ASSET)
+
+    fun getPdfIndexFile(context: Context): File =
+        File(context.applicationContext.filesDir, PDF_INDEX_FILE)
+
+    fun findDuplicates(folder: String): DuplicateScan {
+        if (!nativeLoaded) {
+            return DuplicateScan(
+                ok = false,
+                folder = folder,
+                scanned = 0,
+                groups = emptyList(),
+                error = nativeLoadError ?: "libmaddy_core.so is not loaded.",
+            )
+        }
+        val raw = runCatching { nativeFindDuplicates(folder) }
+            .getOrElse { error ->
+                return DuplicateScan(
+                    ok = false,
+                    folder = folder,
+                    scanned = 0,
+                    groups = emptyList(),
+                    error = "Duplicate scan failed: ${error.message ?: error}",
+                )
+            }
+        return parseDuplicateScan(raw, folder)
+    }
+
+    fun organizeFiles(folder: String): OrganizeResult {
+        if (!nativeLoaded) {
+            return OrganizeResult(
+                ok = false,
+                folder = folder,
+                moved = 0,
+                skipped = 0,
+                counts = emptyMap(),
+                movedFiles = emptyList(),
+                error = nativeLoadError ?: "libmaddy_core.so is not loaded.",
+            )
+        }
+        val raw = runCatching { nativeOrganizeFiles(folder) }
+            .getOrElse { error ->
+                return OrganizeResult(
+                    ok = false,
+                    folder = folder,
+                    moved = 0,
+                    skipped = 0,
+                    counts = emptyMap(),
+                    movedFiles = emptyList(),
+                    error = "Organize failed: ${error.message ?: error}",
+                )
+            }
+        return parseOrganizeResult(raw, folder)
+    }
+
+    fun indexPdfs(context: Context): PdfIndexResult =
+        indexPdfsAt(getPdfIndexFile(context).absolutePath)
+
+    fun indexPdfsAt(dbPath: String): PdfIndexResult {
+        if (!nativeLoaded) {
+            return PdfIndexResult(
+                ok = false,
+                indexed = 0,
+                error = nativeLoadError ?: "libmaddy_core.so is not loaded.",
+            )
+        }
+        val raw = runCatching { nativeIndexPdfs(dbPath) }
+            .getOrElse { error ->
+                return PdfIndexResult(
+                    ok = false,
+                    indexed = 0,
+                    error = "PDF indexing failed: ${error.message ?: error}",
+                )
+            }
+        return parsePdfIndexResult(raw)
+    }
+
+    fun openPdf(context: Context, query: String): PdfOpenResult =
+        openPdfAt(getPdfIndexFile(context).absolutePath, query)
+
+    fun openPdfAt(dbPath: String, query: String): PdfOpenResult {
+        if (!nativeLoaded) {
+            return PdfOpenResult(
+                ok = false,
+                found = false,
+                error = nativeLoadError ?: "libmaddy_core.so is not loaded.",
+            )
+        }
+        val raw = runCatching { nativeOpenPdf(dbPath, query) }
+            .getOrElse { error ->
+                return PdfOpenResult(
+                    ok = false,
+                    found = false,
+                    error = "PDF search failed: ${error.message ?: error}",
+                )
+            }
+        return parsePdfOpenResult(raw)
+    }
 
     fun isReady(): Boolean =
         nativeLoaded && runCatching { nativeIsReady() }.getOrDefault(false)
@@ -278,4 +425,119 @@ object NeedleRouter {
             }
         }
     }
+
+    private fun parseDuplicateScan(raw: String, fallbackFolder: String): DuplicateScan {
+        val json = runCatching { JSONObject(raw.ifBlank { "{}" }) }.getOrNull()
+            ?: return DuplicateScan(
+                ok = false,
+                folder = fallbackFolder,
+                scanned = 0,
+                groups = emptyList(),
+                error = "Native duplicate scan returned invalid JSON.",
+            )
+        val groups = buildList {
+            val array = json.optJSONArray("groups") ?: return@buildList
+            for (index in 0 until array.length()) {
+                val group = array.optJSONObject(index) ?: continue
+                val paths = buildList {
+                    val pathArray = group.optJSONArray("paths") ?: return@buildList
+                    for (pathIndex in 0 until pathArray.length()) {
+                        val path = pathArray.optString(pathIndex)
+                        if (path.isNotBlank()) add(path)
+                    }
+                }
+                if (paths.size >= 2) {
+                    add(
+                        DuplicateGroup(
+                            size = group.optLong("size", 0L),
+                            hash = group.optString("hash"),
+                            paths = paths,
+                        ),
+                    )
+                }
+            }
+        }
+        return DuplicateScan(
+            ok = json.optBoolean("ok", false),
+            folder = json.optString("folder").ifBlank { fallbackFolder },
+            scanned = json.optInt("scanned", 0),
+            groups = groups,
+            error = json.nullableString("error"),
+        )
+    }
+
+    private fun parseOrganizeResult(raw: String, fallbackFolder: String): OrganizeResult {
+        val json = runCatching { JSONObject(raw.ifBlank { "{}" }) }.getOrNull()
+            ?: return OrganizeResult(
+                ok = false,
+                folder = fallbackFolder,
+                moved = 0,
+                skipped = 0,
+                counts = emptyMap(),
+                movedFiles = emptyList(),
+                error = "Native organizer returned invalid JSON.",
+            )
+        val counts = linkedMapOf<String, Int>()
+        json.optJSONObject("counts")?.let { objectValue ->
+            for (key in objectValue.keys()) {
+                counts[key] = objectValue.optInt(key, 0)
+            }
+        }
+        val movedFiles = buildList {
+            val array = json.optJSONArray("moved_files") ?: return@buildList
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                add(
+                    MovedFile(
+                        from = item.optString("from"),
+                        to = item.optString("to"),
+                        bucket = item.optString("bucket"),
+                    ),
+                )
+            }
+        }
+        return OrganizeResult(
+            ok = json.optBoolean("ok", false),
+            folder = json.optString("folder").ifBlank { fallbackFolder },
+            moved = json.optInt("moved", 0),
+            skipped = json.optInt("skipped", 0),
+            counts = counts,
+            movedFiles = movedFiles,
+            error = json.nullableString("error"),
+        )
+    }
+
+    private fun parsePdfIndexResult(raw: String): PdfIndexResult {
+        val json = runCatching { JSONObject(raw.ifBlank { "{}" }) }.getOrNull()
+            ?: return PdfIndexResult(
+                ok = false,
+                indexed = 0,
+                error = "Native PDF indexer returned invalid JSON.",
+            )
+        return PdfIndexResult(
+            ok = json.optBoolean("ok", false),
+            indexed = json.optInt("indexed", 0),
+            error = json.nullableString("error"),
+        )
+    }
+
+    private fun parsePdfOpenResult(raw: String): PdfOpenResult {
+        val json = runCatching { JSONObject(raw.ifBlank { "{}" }) }.getOrNull()
+            ?: return PdfOpenResult(
+                ok = false,
+                found = false,
+                error = "Native PDF search returned invalid JSON.",
+            )
+        return PdfOpenResult(
+            ok = json.optBoolean("ok", false),
+            found = json.optBoolean("found", false),
+            path = json.nullableString("path"),
+            filename = json.nullableString("filename"),
+            folder = json.nullableString("folder"),
+            error = json.nullableString("error"),
+        )
+    }
+
+    private fun JSONObject.nullableString(key: String): String? =
+        if (!has(key) || isNull(key)) null else optString(key).takeIf { it.isNotBlank() }
 }

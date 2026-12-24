@@ -12,10 +12,12 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -32,6 +34,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -86,6 +89,9 @@ class MainActivity : Activity() {
     private var utteranceCounter = 0
 
     private var confirmDialog: AlertDialog? = null
+    private var duplicateDialog: AlertDialog? = null
+    private var storageDialog: AlertDialog? = null
+    private var storageAccessGranted = false
 
     /** Live wake-word status lines from WakeWordService ("Wake: listening", …). */
     private val wakeStatusReceiver = object : BroadcastReceiver() {
@@ -122,6 +128,7 @@ class MainActivity : Activity() {
         val log: String,
         val message: String? = null,
         val toast: String? = null,
+        val duplicateScan: NeedleRouter.DuplicateScan? = null,
     )
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -138,6 +145,8 @@ class MainActivity : Activity() {
         refreshWakeDebugFromPrefs()
         addBubble(LABEL_MADDY, "Ready. Tap the mic or type a command.")
         initNeedleRouter()
+        storageAccessGranted = hasStorageAccess()
+        main.post { promptForStorageAccessIfNeeded() }
 
         // Wake launch arrives here when no live instance exists to take onNewIntent.
         val launchingFromWake =
@@ -169,6 +178,11 @@ class MainActivity : Activity() {
         resumed = true
         refreshWakeStatusFromPrefs()
         refreshWakeDebugFromPrefs()
+        val granted = hasStorageAccess()
+        if (granted && !storageAccessGranted) {
+            log("All files access granted.")
+        }
+        storageAccessGranted = granted
         if (pendingAutoListen) {
             pendingAutoListen = false
             autoListenFromWake()
@@ -191,6 +205,10 @@ class MainActivity : Activity() {
         main.removeCallbacks(listenTimeout)
         confirmDialog?.dismiss()
         confirmDialog = null
+        duplicateDialog?.dismiss()
+        duplicateDialog = null
+        storageDialog?.dismiss()
+        storageDialog = null
         stopListening()
         recognizer?.destroy()
         recognizer = null
@@ -400,6 +418,13 @@ class MainActivity : Activity() {
         content.addView(actionButton("Open Wi-Fi Settings") { openSettingsSection("wifi") })
         content.addView(actionButton("Open Bluetooth Settings") { openSettingsSection("bluetooth") })
         content.addView(actionButton("Open Developer Options") { openSettingsSection("developer") })
+        content.addView(actionButton("Grant All Files Access") {
+            if (hasStorageAccess()) {
+                log("All files access already granted.")
+            } else {
+                promptForStorageAccessIfNeeded()
+            }
+        })
         content.addView(actionButton("Needle 3 Model Status") { reportModelStatus() })
 
         debugPanel.addView(
@@ -968,6 +993,15 @@ class MainActivity : Activity() {
                     addBubble(LABEL_MADDY, "I need microphone access to hear \"Hey Maddy\".")
                 }
             }
+            REQUEST_STORAGE -> {
+                storageAccessGranted = hasStorageAccess()
+                if (storageAccessGranted) {
+                    log("Storage access granted.")
+                } else {
+                    log("Storage access denied.")
+                    addBubble(LABEL_MADDY, "All files access is needed for file tools.")
+                }
+            }
         }
     }
 
@@ -1078,6 +1112,17 @@ class MainActivity : Activity() {
     }
 
     private fun executeToolCall(call: NeedleRouter.ToolCall, confidence: Double) {
+        if (call.name in FILE_TOOLS && !hasStorageAccess()) {
+            promptForStorageAccessIfNeeded()
+            val summary = NeedleRouter.formatCall(call)
+            finishWithReply(
+                Outcome(
+                    log = "${call.name}: MANAGE_EXTERNAL_STORAGE required",
+                    message = "All files access is needed to run $summary. Grant it in Settings, then try again.",
+                ),
+            )
+            return
+        }
         val scoreText = String.format(Locale.US, "%.2f", confidence)
         worker.execute {
             val outcome = runCatching { dispatchTool(call, scoreText) }
@@ -1111,8 +1156,12 @@ class MainActivity : Activity() {
             }
             "find_duplicates" -> {
                 val folder = call.arguments.optString("folder", "Downloads").ifBlank { "Downloads" }
-                val report = actions.findDuplicates(folder)
-                Outcome(log = "${report.log} [$scoreText]", message = report.message)
+                val search = actions.findDuplicates(folder)
+                Outcome(
+                    log = "${search.report.log} [$scoreText]",
+                    message = search.report.message,
+                    duplicateScan = search.scan,
+                )
             }
             "organize_files" -> {
                 val folder = call.arguments.optString("folder", "Downloads").ifBlank { "Downloads" }
@@ -1127,24 +1176,10 @@ class MainActivity : Activity() {
             "open_settings" -> {
                 val section = call.arguments.optString("section").trim()
                 val action = call.arguments.optString("action", "open").ifBlank { "open" }
-                val opened = actions.openSettingsPanel(section)
-                val note = if (action != "open") {
-                    " Toggle it directly on screen (Accessibility Service is disabled)."
-                } else {
-                    ""
-                }
-                val sectionLabel = if (section.equals("usb_debugging", ignoreCase = true)) {
-                    "Developer options (USB debugging)"
-                } else {
-                    "$section settings"
-                }
+                val result = actions.openSettings(section, action)
                 Outcome(
-                    log = "open_settings($section, action=$action) [$scoreText] -> $opened",
-                    message = if (opened) {
-                        "Opening $sectionLabel.$note"
-                    } else {
-                        "Couldn't open $sectionLabel."
-                    },
+                    log = "open_settings($section, action=$action) [$scoreText] -> ${result.method}: ${result.message}",
+                    message = result.message,
                 )
             }
             "wake_maddy_chat" -> Outcome(
@@ -1168,6 +1203,10 @@ class MainActivity : Activity() {
             addBubble(LABEL_MADDY, message)
             spoke = speak(message)
         }
+        val scan = outcome.duplicateScan
+        if (scan != null && scan.ok && scan.groups.isNotEmpty()) {
+            showDuplicatePreview(scan)
+        }
         if (wakeSessionActive) {
             if (voiceReplyOn && spoke) {
                 awaitingReplySpeech = true
@@ -1175,6 +1214,146 @@ class MainActivity : Activity() {
                 finishWakeSession()
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Duplicate preview: user picks files, then confirms deletion.
+    // Native Rust never deletes anything.
+    // -----------------------------------------------------------------------
+
+    private fun showDuplicatePreview(scan: NeedleRouter.DuplicateScan) {
+        if (isFinishing || isDestroyed) {
+            finishWakeSession()
+            return
+        }
+        val entries = mutableListOf<Pair<String, String>>()
+        for ((groupIndex, group) in scan.groups.withIndex()) {
+            val sizeLabel = formatBytes(group.size)
+            for (path in group.paths) {
+                val displayPath = path.removePrefix(STORAGE_ROOT_PREFIX)
+                val label = "Group ${groupIndex + 1} · $sizeLabel · $displayPath"
+                entries += label to path
+            }
+        }
+        if (entries.isEmpty()) return
+
+        val labels = entries.map { it.first }.toTypedArray()
+        val paths = entries.map { it.second }
+        val checked = BooleanArray(paths.size)
+        duplicateDialog?.dismiss()
+        var handled = false
+        var dialogRef: AlertDialog? = null
+
+        val alert = AlertDialog.Builder(this)
+            .setTitle("Duplicates in ${File(scan.folder).name} (${scan.groups.size} groups)")
+            .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
+                checked[which] = isChecked
+                dialogRef?.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = checked.any { it }
+            }
+            .setPositiveButton("Delete Selected") { _, _ ->
+                val selected = paths.filterIndexed { index, _ -> checked[index] }
+                handled = true
+                if (selected.isEmpty()) {
+                    finishWithReply(
+                        Outcome(
+                            log = "delete_files: nothing selected",
+                            message = "No files were selected.",
+                        ),
+                    )
+                } else {
+                    worker.execute {
+                        val report = runCatching { actions.deleteFiles(selected) }
+                            .getOrElse { error ->
+                                DeviceActions.ActionReport(
+                                    ok = false,
+                                    log = "delete_files failed: ${error.message}",
+                                    message = "Delete failed: ${error.message}",
+                                )
+                            }
+                        main.post { finishWithReply(Outcome(log = report.log, message = report.message)) }
+                    }
+                }
+            }
+            .setNegativeButton("Cancel") { _, _ ->
+                handled = true
+                finishWithReply(
+                    Outcome(log = "Duplicate deletion cancelled.", message = "No files deleted."),
+                )
+            }
+            .setOnDismissListener {
+                duplicateDialog = null
+                if (!handled) finishWakeSession()
+            }
+            .create()
+        dialogRef = alert
+        duplicateDialog = alert
+        alert.setOnShowListener {
+            alert.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = false
+        }
+        alert.show()
+    }
+
+    private fun formatBytes(bytes: Long): String {
+        if (bytes < 1024L) return "$bytes B"
+        val units = arrayOf("KB", "MB", "GB", "TB")
+        var value = bytes.toDouble()
+        var unit = 0
+        while (value >= 1024.0 && unit < units.lastIndex) {
+            value /= 1024.0
+            unit += 1
+        }
+        return String.format(Locale.US, "%.1f %s", value, units[unit])
+    }
+
+    // -----------------------------------------------------------------------
+    // All files access (MANAGE_EXTERNAL_STORAGE, API 30+).
+    // -----------------------------------------------------------------------
+
+    private fun hasStorageAccess(): Boolean = actions.hasStorageAccess()
+
+    /** Shows the storage-access rationale dialog if access is still missing. */
+    private fun promptForStorageAccessIfNeeded(): Boolean {
+        if (hasStorageAccess()) {
+            storageAccessGranted = true
+            return true
+        }
+        if (isFinishing || isDestroyed) return false
+        if (storageDialog?.isShowing == true) return false
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("All files access required")
+            .setMessage(
+                "MaddyControl needs All files access to find duplicates, organize files, and search PDFs on this phone.",
+            )
+            .setPositiveButton("Grant") { _, _ -> openAllFilesAccessSettings() }
+            .setNegativeButton("Not now", null)
+            .setOnDismissListener { storageDialog = null }
+            .create()
+        storageDialog = dialog
+        dialog.show()
+        return false
+    }
+
+    private fun openAllFilesAccessSettings(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            requestPermissions(
+                arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE),
+                REQUEST_STORAGE,
+            )
+            return true
+        }
+        val packageUri = Uri.parse("package:$packageName")
+        val candidates = listOf(
+            Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, packageUri),
+            Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri),
+        )
+        for (intent in candidates) {
+            val started = runCatching { startActivity(intent) }.isSuccess
+            if (started) return true
+        }
+        log("Could not open All files access settings.")
+        return false
     }
 
     // -----------------------------------------------------------------------
@@ -1212,6 +1391,10 @@ class MainActivity : Activity() {
 
         const val REQUEST_AUDIO = 101
         const val REQUEST_WAKE_WORD = 103
+        const val REQUEST_STORAGE = 104
+
+        val FILE_TOOLS = setOf("find_duplicates", "organize_files", "open_pdf")
+        const val STORAGE_ROOT_PREFIX = "/storage/emulated/0/"
 
         const val LABEL_YOU = "You"
         const val LABEL_MADDY = "Maddy"

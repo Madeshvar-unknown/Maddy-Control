@@ -113,8 +113,8 @@ pub fn tool_schemas_json() -> &'static str {
         },
         "action": {
           "type": "string",
-          "enum": ["open", "enable", "disable", "toggle"],
-          "description": "Requested action for the settings section.",
+          "enum": ["open", "on", "off", "toggle", "enable", "disable"],
+          "description": "Requested action for the settings section. Use on/off for usb_debugging.",
           "default": "open"
         }
       },

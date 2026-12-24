@@ -14,6 +14,10 @@ jni = "0.21"
 # JSON schema and structured tool-call envelopes.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Fast content hashing for the staged duplicate finder.
+blake3 = "1"
+# Local SQLite FTS5 index for "Bring Me This PDF".
+rusqlite = { version = "0.41", features = ["bundled"] }
 
 [profile.release]
 lto = true

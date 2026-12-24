@@ -4,7 +4,9 @@
 //! `arm64-v8a`, `needle.rs` links statically against Cactus `libcactus.a` and
 //! mmaps `filesDir/needle3.cact` for offline tool calling.
 
+pub mod file_tools;
 pub mod needle;
+pub mod pdf;
 
 use jni::objects::{JObject, JString};
 use jni::sys::{jboolean, jstring, JNI_FALSE, JNI_TRUE};
@@ -66,4 +68,50 @@ pub extern "system" fn Java_com_maddy_control_NeedleRouter_nativeToolSchemas(
     _router: JObject<'_>,
 ) -> jstring {
     to_jstring(&env, needle::tool_schemas_json())
+}
+
+/// `NeedleRouter.nativeFindDuplicates(folder: String): String`
+#[no_mangle]
+pub extern "system" fn Java_com_maddy_control_NeedleRouter_nativeFindDuplicates(
+    mut env: JNIEnv<'_>,
+    _router: JObject<'_>,
+    folder: JString<'_>,
+) -> jstring {
+    let folder = read_jstring(&mut env, &folder);
+    to_jstring(&env, &file_tools::find_duplicates_json(&folder))
+}
+
+/// `NeedleRouter.nativeOrganizeFiles(folder: String): String`
+#[no_mangle]
+pub extern "system" fn Java_com_maddy_control_NeedleRouter_nativeOrganizeFiles(
+    mut env: JNIEnv<'_>,
+    _router: JObject<'_>,
+    folder: JString<'_>,
+) -> jstring {
+    let folder = read_jstring(&mut env, &folder);
+    to_jstring(&env, &file_tools::organize_files_json(&folder))
+}
+
+/// `NeedleRouter.nativeIndexPdfs(dbPath: String): String`
+#[no_mangle]
+pub extern "system" fn Java_com_maddy_control_NeedleRouter_nativeIndexPdfs(
+    mut env: JNIEnv<'_>,
+    _router: JObject<'_>,
+    db_path: JString<'_>,
+) -> jstring {
+    let db_path = read_jstring(&mut env, &db_path);
+    to_jstring(&env, &pdf::index_pdfs_json(&db_path))
+}
+
+/// `NeedleRouter.nativeOpenPdf(dbPath: String, query: String): String`
+#[no_mangle]
+pub extern "system" fn Java_com_maddy_control_NeedleRouter_nativeOpenPdf(
+    mut env: JNIEnv<'_>,
+    _router: JObject<'_>,
+    db_path: JString<'_>,
+    query: JString<'_>,
+) -> jstring {
+    let db_path = read_jstring(&mut env, &db_path);
+    let query = read_jstring(&mut env, &query);
+    to_jstring(&env, &pdf::open_pdf_json(&db_path, &query))
 }
