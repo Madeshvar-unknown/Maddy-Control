@@ -1116,17 +1116,6 @@ class MainActivity : Activity() {
 
     private fun executeToolCall(call: NeedleRouter.ToolCall, confidence: Double) {
         val scoreText = String.format(Locale.US, "%.2f", confidence)
-        if (call.name in FILE_TOOLS && !hasStorageAccess()) {
-            promptForStorageAccessIfNeeded()
-            val summary = NeedleRouter.formatCall(call)
-            finishWithReply(
-                Outcome(
-                    log = "${call.name} [$scoreText]: MANAGE_EXTERNAL_STORAGE required",
-                    message = "All files access is needed to run $summary. Grant it in Settings, then try again.",
-                ),
-            )
-            return
-        }
         val btState = call.arguments.optString("state").trim().lowercase(Locale.US)
         if (call.name == "set_bluetooth" && btState != "off" &&
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
@@ -1171,31 +1160,6 @@ class MainActivity : Activity() {
                     )
                 }
             }
-            "find_duplicates" -> {
-                val folder = call.arguments.optString("folder", "Downloads").ifBlank { "Downloads" }
-                val search = actions.findDuplicates(folder)
-                Outcome(
-                    log = "${call.name}($folder) [$scoreText] -> ${search.report.log}",
-                    message = search.report.message,
-                    duplicateScan = search.scan,
-                )
-            }
-            "organize_files" -> {
-                val folder = call.arguments.optString("folder", "Downloads").ifBlank { "Downloads" }
-                val report = actions.organizeFiles(folder)
-                Outcome(
-                    log = "${call.name}($folder) [$scoreText] -> ${report.log}",
-                    message = report.message,
-                )
-            }
-            "open_pdf" -> {
-                val query = call.arguments.optString("query").trim()
-                val report = actions.openPdf(query)
-                Outcome(
-                    log = "${call.name}($query) [$scoreText] -> ${report.log}",
-                    message = report.message,
-                )
-            }
             "open_settings" -> {
                 val section = call.arguments.optString("section").trim()
                 val action = call.arguments.optString("action", "open").ifBlank { "open" }
@@ -1221,11 +1185,14 @@ class MainActivity : Activity() {
                     message = result.message,
                 )
             }
-            "wake_maddy_chat" -> Outcome(
-                log = "${call.name} [$scoreText] -> $CHAT_COMING_SOON",
-                message = CHAT_COMING_SOON,
-                toast = CHAT_COMING_SOON,
-            )
+            "wake_maddy_agent" -> {
+                val prompt = call.arguments.optString("prompt").trim()
+                Outcome(
+                    log = "${call.name}($prompt) [$scoreText] -> $AGENT_COMING_SOON",
+                    message = AGENT_COMING_SOON,
+                    toast = AGENT_COMING_SOON,
+                )
+            }
             else -> Outcome(
                 log = "unknown tool ${call.name} [$scoreText]",
                 message = NO_MATCH_MESSAGE,
@@ -1421,7 +1388,7 @@ class MainActivity : Activity() {
     private companion object {
         const val TAG = "MaddyControl"
         const val NO_MATCH_MESSAGE = "No matching tool"
-        const val CHAT_COMING_SOON = "Maddy Chat mode coming in Phase 3"
+        const val AGENT_COMING_SOON = "Maddy agent coming in Phase 3"
 
         const val PREFS = "maddy_prefs"
         const val KEY_VOICE_REPLY = "voice_reply"
@@ -1433,7 +1400,6 @@ class MainActivity : Activity() {
         const val REQUEST_STORAGE = 104
         const val REQUEST_BLUETOOTH = 105
 
-        val FILE_TOOLS = setOf("find_duplicates", "organize_files", "open_pdf")
         const val STORAGE_ROOT_PREFIX = "/storage/emulated/0/"
 
         const val LABEL_YOU = "You"

@@ -27,25 +27,25 @@ On first launch, `NeedleRouter` copies `assets/needle3.cact` to `filesDir/needle
 (uncompressed in the APK via `noCompress += "cact"`) so Rust can `mmap` it read-only and pass it
 to `cactus_load`.
 
-### Tools
+### Tools (fast device reflexes only)
 
-- `open_app(app_name: String)` — launches an installed app; regex `triggers` exclude Settings, PDF, Wi-Fi, and Bluetooth phrases so those route to their dedicated tools.
-- `find_duplicates(folder: String = "Downloads")` — Rust `blake3` staged scan (size → 4 KB pre-hash → full hash); Kotlin shows a checkbox preview and only deletes files the user selects.
-- `organize_files(folder: String = "Downloads")` — Rust organizer moves loose files into `Documents/`, `Images/`, `Videos/`, `Archives/`, and `APKs/`.
-- `open_pdf(query: String)` — Rust SQLite FTS5 index in `filesDir/pdf_index.db` (`filename` + parent folder path); opens the best match through `FileProvider` + `ACTION_VIEW` (`application/pdf`).
-- `open_settings(section: String, action: String = "open")` (`developer`, `usb_debugging`, `display`)
+- `open_app(app_name: String)` — launches an installed app; regex `triggers` exclude Settings, Wi-Fi, and Bluetooth phrases so those route to their dedicated tools.
+- `open_settings(section: String, action: String = "open")` (`developer`, `usb_debugging`)
   - `usb_debugging` with `on` / `off` writes `Settings.Global.ADB_ENABLED` directly when `WRITE_SECURE_SETTINGS` is granted (for example via `adb shell pm grant com.maddy.control android.permission.WRITE_SECURE_SETTINGS`), otherwise it opens Developer Options directly. No Accessibility Service is used.
 - `set_wifi(state: "on" | "off")` — opens `Settings.Panel.ACTION_WIFI` on Android 10+, falling back to `Settings.ACTION_WIFI_SETTINGS`.
-- `set_bluetooth(state: "on" | "off")` — for `on`, launches `BluetoothAdapter.ACTION_REQUEST_ENABLE` (requires `BLUETOOTH_CONNECT` on Android 12+, requested at runtime) with Bluetooth settings fallback; for `off`, opens `Settings.ACTION_BLUETOOTH_SETTINGS`.
-- `wake_maddy_chat(prompt: String)` (stubbed: shows `"Maddy Chat mode coming in Phase 3"`)
+- `set_bluetooth(state: "on" | "off")` — for `on`, launches `BluetoothAdapter.ACTION_REQUEST_ENABLE` (requires `BLUETOOTH_CONNECT` on Android 12+, requested at runtime); for `off`, opens `Settings.ACTION_BLUETOOTH_SETTINGS`.
+- `wake_maddy_agent(prompt: String)` — Tier 2 2B agent entrypoint for file organization, duplicate finding, PDF search/reading, research, and general conversation (stubbed until Phase 3).
 
-`MANAGE_EXTERNAL_STORAGE` ("All files access") is checked and prompted on launch and before any file tool runs. On first use, `open_pdf` builds the PDF FTS5 index and refreshes it once when a query misses.
+The Rust file/duplicate/PDF functions (`find_duplicates`, `organize_files`, `open_pdf`) remain intact in `file_tools.rs` / `pdf.rs` and are detached from Needle 3 for Phase 3.
 
-### Confidence gating
+`MANAGE_EXTERNAL_STORAGE` ("All files access") is checked and prompted on launch. On first use, the PDF FTS5 index is built and refreshed once when a query misses.
+
+### Confidence gating and fallback
 
 - `>= 0.65`: execute automatically
-- `0.35–0.64`: ask for user confirmation via dialog
-- Empty or `< 0.35`: show `"No matching tool"`
+- `0.45–0.64`: ask for user confirmation via dialog
+- No tool returned or `< 0.45`: fall back to `wake_maddy_agent` with the user's original text instead of failing
+- Empty input: show `"No matching tool"`
 
 ## Code map
 

@@ -8,28 +8,25 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 pub const CONFIDENCE_EXECUTE: f64 = 0.65;
-pub const CONFIDENCE_CONFIRM: f64 = 0.35;
+pub const CONFIDENCE_CONFIRM: f64 = 0.45;
+/// Below this confidence (or when no tool is returned), route to the Tier 2 agent.
+pub const AGENT_FALLBACK_THRESHOLD: f64 = 0.45;
+pub const WAKE_AGENT_TOOL: &str = "wake_maddy_agent";
 
 pub const ALLOWED_TOOLS: &[&str] = &[
     "open_app",
-    "find_duplicates",
-    "organize_files",
-    "open_pdf",
-    "open_settings",
     "set_wifi",
     "set_bluetooth",
-    "wake_maddy_chat",
+    "open_settings",
+    "wake_maddy_agent",
 ];
 
-pub const ALLOWED_SETTINGS_SECTIONS: &[&str] = &[
-    "developer",
-    "usb_debugging",
-    "display",
-];
+pub const ALLOWED_SETTINGS_SECTIONS: &[&str] = &["developer", "usb_debugging"];
 
 #[cfg(target_os = "android")]
-const SYSTEM_PROMPT: &str = "You are MaddyControl's on-device tool router on Android. \
-Pick the single best matching tool for the user's command. \
+const SYSTEM_PROMPT: &str = "You are MaddyControl's fast on-device device-reflex router on Android. \
+Pick the single best matching device tool for the user's command. \
+For file organization, finding duplicate files, searching or reading PDFs, research, or general conversation, call wake_maddy_agent with the user's request. \
 Keep argument values faithful to what the user said.";
 
 #[cfg(target_os = "android")]
@@ -44,8 +41,8 @@ pub fn tool_schemas_json() -> &'static str {
     r#"[
   {
     "name": "open_app",
-    "description": "Open, go to, launch, start, switch to, or take the user to an installed app on the phone.",
-    "triggers": ["(?i)\\b(open|go to|launch|switch to|start|take me to)\\b(?!.*\\b(settings?|pdf|wi-?fi|bluetooth|bt)\\b)"],
+    "description": "Open, go to, launch, start, switch to, or take the user to an installed app.",
+    "triggers": ["(?i)\\b(open|go to|launch|switch to|start|take me to)\\b(?!.*\\b(settings?|wi-?fi|bluetooth)\\b)"],
     "parameters": {
       "type": "object",
       "properties": {
@@ -55,71 +52,6 @@ pub fn tool_schemas_json() -> &'static str {
         }
       },
       "required": ["app_name"]
-    }
-  },
-  {
-    "name": "find_duplicates",
-    "description": "Find, check, or scan for duplicate files in a folder.",
-    "parameters": {
-      "type": "object",
-      "properties": {
-        "folder": {
-          "type": "string",
-          "description": "Folder name to scan for duplicate files, such as Downloads, Documents, or DCIM.",
-          "default": "Downloads"
-        }
-      },
-      "required": []
-    }
-  },
-  {
-    "name": "organize_files",
-    "description": "Organize and sort files by type inside a folder on the device.",
-    "parameters": {
-      "type": "object",
-      "properties": {
-        "folder": {
-          "type": "string",
-          "description": "Folder name to organize, such as Downloads, Documents, or Pictures.",
-          "default": "Downloads"
-        }
-      },
-      "required": []
-    }
-  },
-  {
-    "name": "open_pdf",
-    "description": "Find, bring me, search for, or open a PDF document by name.",
-    "parameters": {
-      "type": "object",
-      "properties": {
-        "query": {
-          "type": "string",
-          "description": "Filename keywords or topic of the PDF document to open."
-        }
-      },
-      "required": ["query"]
-    }
-  },
-  {
-    "name": "open_settings",
-    "description": "Open a specific Android system settings screen (Developer options, USB debugging, or Display).",
-    "parameters": {
-      "type": "object",
-      "properties": {
-        "section": {
-          "type": "string",
-          "enum": ["developer", "usb_debugging", "display"],
-          "description": "Settings section to open."
-        },
-        "action": {
-          "type": "string",
-          "enum": ["open", "on", "off", "toggle", "enable", "disable"],
-          "description": "Requested action for the settings section. Use on/off for usb_debugging.",
-          "default": "open"
-        }
-      },
-      "required": ["section"]
     }
   },
   {
@@ -153,14 +85,35 @@ pub fn tool_schemas_json() -> &'static str {
     }
   },
   {
-    "name": "wake_maddy_chat",
-    "description": "Answer a general question, have a conversation, or handle requests not covered by device tools.",
+    "name": "open_settings",
+    "description": "Open Android Developer options or USB debugging settings.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "section": {
+          "type": "string",
+          "enum": ["developer", "usb_debugging"],
+          "description": "Settings section to open."
+        },
+        "action": {
+          "type": "string",
+          "enum": ["open", "on", "off", "toggle", "enable", "disable"],
+          "description": "Requested action for the settings section. Use on/off for usb_debugging.",
+          "default": "open"
+        }
+      },
+      "required": ["section"]
+    }
+  },
+  {
+    "name": "wake_maddy_agent",
+    "description": "Wake Maddy for file organization, finding duplicate files, searching or reading PDFs, research, or general conversation.",
     "parameters": {
       "type": "object",
       "properties": {
         "prompt": {
           "type": "string",
-          "description": "The user's question or conversational message for Maddy Chat."
+          "description": "The user's full request for Maddy."
         }
       },
       "required": ["prompt"]
@@ -264,10 +217,10 @@ impl InitResult {
     }
 }
 
-/// Applies the Phase 2 confidence thresholds:
+/// Applies the confidence thresholds:
 /// - `>= 0.65` with at least one call -> `Execute`
-/// - `0.35..0.65` with at least one call -> `Confirm`
-/// - empty or `< 0.35` -> `NoMatch`
+/// - `0.45..0.65` with at least one call -> `Confirm`
+/// - empty or `< 0.45` -> `NoMatch` (and `route_with` falls back to `wake_maddy_agent`)
 pub fn gate_decision(tool_calls: &[ToolCall], confidence: f64) -> GateDecision {
     if tool_calls.is_empty() || !confidence.is_finite() {
         return GateDecision::NoMatch;
@@ -294,16 +247,6 @@ fn normalize_tool_call(raw: &Value) -> Option<ToolCall> {
 
     if let Some(map) = args.as_object_mut() {
         match name {
-            "find_duplicates" | "organize_files" => {
-                let missing = map
-                    .get("folder")
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().is_empty())
-                    .unwrap_or(true);
-                if missing {
-                    map.insert("folder".to_string(), Value::String("Downloads".to_string()));
-                }
-            }
             "open_settings" => {
                 let missing_action = map
                     .get("action")
@@ -321,11 +264,9 @@ fn normalize_tool_call(raw: &Value) -> Option<ToolCall> {
                 let normalized = match section.as_str() {
                     "developer_options" => "developer",
                     "usb" | "adb" => "usb_debugging",
-                    "screen" => "display",
                     other => other,
                 };
-                // Wi-Fi/Bluetooth moved to dedicated set_wifi/set_bluetooth tools; reject
-                // unknown or removed sections instead of dispatching them here.
+                // Only Developer options and USB debugging stay on Needle 3.
                 if !ALLOWED_SETTINGS_SECTIONS.contains(&normalized) {
                     return None;
                 }
@@ -442,6 +383,38 @@ pub fn parse_completion_envelope(raw_json: &str) -> RouteResult {
     }
 }
 
+/// Routes low-confidence or tool-less Needle 3 output to the Tier 2 agent so
+/// file work, PDFs, research, and chat never fail at the gate.
+fn with_agent_fallback(result: RouteResult, text: &str) -> RouteResult {
+    let needs_fallback = !result.success
+        || result.tool_calls.is_empty()
+        || result.confidence < AGENT_FALLBACK_THRESHOLD;
+    if !needs_fallback {
+        return result;
+    }
+
+    let reasoning = if result.reasoning.is_empty() {
+        "Fallback to wake_maddy_agent".to_string()
+    } else {
+        result.reasoning.clone()
+    };
+
+    RouteResult {
+        success: true,
+        error: None,
+        response_type: "call".to_string(),
+        confidence: result.confidence,
+        decision: GateDecision::Execute,
+        tool_calls: vec![ToolCall {
+            name: WAKE_AGENT_TOOL.to_string(),
+            arguments: json!({ "prompt": text }),
+        }],
+        suppressed_calls: result.suppressed_calls,
+        reasoning,
+        raw_response: result.raw_response,
+    }
+}
+
 /// Shared routing entrypoint that accepts any backend closure (real Cactus or test stub).
 pub fn route_with<F>(command: &str, complete: F) -> RouteResult
 where
@@ -451,10 +424,11 @@ where
     if text.is_empty() {
         return RouteResult::no_match("No matching tool");
     }
-    match complete(text) {
+    let result = match complete(text) {
         Ok(raw_json) => parse_completion_envelope(&raw_json),
         Err(err) => RouteResult::error(err),
-    }
+    };
+    with_agent_fallback(result, text)
 }
 
 #[cfg(target_os = "android")]
@@ -730,7 +704,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_schema_declares_all_eight_tools_and_constraints() {
+    fn tool_schema_declares_five_tools_and_constraints() {
         let parsed: Value = serde_json::from_str(tool_schemas_json()).expect("valid tool JSON");
         let tools = parsed.as_array().expect("tool list");
         let names: Vec<&str> = tools
@@ -738,12 +712,20 @@ mod tests {
             .filter_map(|t| t.get("name").and_then(Value::as_str))
             .collect();
         assert_eq!(names, ALLOWED_TOOLS);
-        assert_eq!(names.len(), 8);
+        assert_eq!(names.len(), 5);
+        assert!(!names.contains(&"find_duplicates"));
+        assert!(!names.contains(&"organize_files"));
+        assert!(!names.contains(&"open_pdf"));
+        assert!(!names.contains(&"wake_maddy_chat"));
 
         let open_app = tools
             .iter()
             .find(|t| t["name"] == "open_app")
             .expect("open_app schema");
+        assert_eq!(
+            open_app["description"],
+            "Open, go to, launch, start, switch to, or take the user to an installed app."
+        );
         let triggers: Vec<&str> = open_app["triggers"]
             .as_array()
             .expect("open_app triggers")
@@ -752,7 +734,7 @@ mod tests {
             .collect();
         assert_eq!(
             triggers,
-            vec![r"(?i)\b(open|go to|launch|switch to|start|take me to)\b(?!.*\b(settings?|pdf|wi-?fi|bluetooth|bt)\b)"]
+            vec![r"(?i)\b(open|go to|launch|switch to|start|take me to)\b(?!.*\b(settings?|wi-?fi|bluetooth)\b)"]
         );
 
         let settings = tools
@@ -766,6 +748,8 @@ mod tests {
             .filter_map(Value::as_str)
             .collect();
         assert_eq!(sections, ALLOWED_SETTINGS_SECTIONS);
+        assert_eq!(sections, vec!["developer", "usb_debugging"]);
+        assert!(!sections.contains(&"display"));
         assert!(!sections.contains(&"wifi"));
         assert!(!sections.contains(&"bluetooth"));
         assert_eq!(settings["parameters"]["properties"]["action"]["default"], "open");
@@ -782,18 +766,16 @@ mod tests {
             );
         }
 
-        let find_dup = tools
+        let agent = tools
             .iter()
-            .find(|t| t["name"] == "find_duplicates")
-            .expect("find_duplicates schema");
-        assert_eq!(find_dup["parameters"]["properties"]["folder"]["default"], "Downloads");
-
-        let organize = tools
-            .iter()
-            .find(|t| t["name"] == "organize_files")
-            .expect("organize_files schema");
-        assert_eq!(organize["parameters"]["properties"]["folder"]["default"], "Downloads");
-    }
+            .find(|t| t["name"] == "wake_maddy_agent")
+            .expect("wake_maddy_agent schema");
+        assert_eq!(
+            agent["description"],
+            "Wake Maddy for file organization, finding duplicate files, searching or reading PDFs, research, or general conversation."
+        );
+        assert_eq!(agent["parameters"]["required"], json!(["prompt"]));
+  }
 
     #[test]
     fn confidence_gating_thresholds_are_exact() {
@@ -805,8 +787,8 @@ mod tests {
         assert_eq!(gate_decision(&calls, 0.92), GateDecision::Execute);
         assert_eq!(gate_decision(&calls, 0.65), GateDecision::Execute);
         assert_eq!(gate_decision(&calls, 0.6499), GateDecision::Confirm);
-        assert_eq!(gate_decision(&calls, 0.35), GateDecision::Confirm);
-        assert_eq!(gate_decision(&calls, 0.3499), GateDecision::NoMatch);
+        assert_eq!(gate_decision(&calls, 0.45), GateDecision::Confirm);
+        assert_eq!(gate_decision(&calls, 0.4499), GateDecision::NoMatch);
         assert_eq!(gate_decision(&calls, 0.0), GateDecision::NoMatch);
         assert_eq!(gate_decision(&calls, f64::NAN), GateDecision::NoMatch);
         assert_eq!(gate_decision(&[], 0.99), GateDecision::NoMatch);
@@ -823,13 +805,13 @@ mod tests {
         assert_eq!(high.tool_calls[0].arguments["app_name"], "YouTube");
 
         let mid = parse_completion_envelope(
-            r#"{"type":"call","success":true,"function_calls":[{"name":"open_pdf","arguments":{"query":"invoice"}}],"confidence":0.50}"#,
+            r#"{"type":"call","success":true,"function_calls":[{"name":"set_wifi","arguments":{"state":"on"}}],"confidence":0.50}"#,
         );
         assert_eq!(mid.decision, GateDecision::Confirm);
-        assert_eq!(mid.tool_calls[0].arguments["query"], "invoice");
+        assert_eq!(mid.tool_calls[0].arguments["state"], "on");
 
         let low = parse_completion_envelope(
-            r#"{"type":"call","success":true,"function_calls":[{"name":"open_pdf","arguments":{"query":"invoice"}}],"confidence":0.22}"#,
+            r#"{"type":"call","success":true,"function_calls":[{"name":"set_wifi","arguments":{"state":"on"}}],"confidence":0.22}"#,
         );
         assert_eq!(low.decision, GateDecision::NoMatch);
 
@@ -843,16 +825,6 @@ mod tests {
 
     #[test]
     fn applies_default_arguments_and_normalizes_settings_section() {
-        let dup = parse_completion_envelope(
-            r#"{"type":"call","success":true,"function_calls":[{"name":"find_duplicates","arguments":{}}],"confidence":0.8}"#,
-        );
-        assert_eq!(dup.tool_calls[0].arguments["folder"], "Downloads");
-
-        let org = parse_completion_envelope(
-            r#"{"type":"call","success":true,"function_calls":[{"name":"organize_files","arguments":{"folder":"Documents"}}],"confidence":0.8}"#,
-        );
-        assert_eq!(org.tool_calls[0].arguments["folder"], "Documents");
-
         let settings = parse_completion_envelope(
             r#"{"type":"call","success":true,"function_calls":[{"name":"open_settings","arguments":{"section":"Wi-Fi"}}],"confidence":0.9}"#,
         );
@@ -863,6 +835,11 @@ mod tests {
             r#"{"type":"call","success":true,"function_calls":[{"name":"open_settings","arguments":{"section":"bluetooth"}}],"confidence":0.9}"#,
         );
         assert!(bluetooth.tool_calls.is_empty());
+
+        let display = parse_completion_envelope(
+            r#"{"type":"call","success":true,"function_calls":[{"name":"open_settings","arguments":{"section":"display"}}],"confidence":0.9}"#,
+        );
+        assert!(display.tool_calls.is_empty());
 
         let developer = parse_completion_envelope(
             r#"{"type":"call","success":true,"function_calls":[{"name":"open_settings","arguments":{"section":"developer_options"}}],"confidence":0.9}"#,
@@ -900,9 +877,28 @@ mod tests {
     }
 
     #[test]
+    fn file_tools_are_detached_from_needle3() {
+        for raw in [
+            r#"{"type":"call","success":true,"function_calls":[{"name":"find_duplicates","arguments":{"folder":"Downloads"}}],"confidence":0.9}"#,
+            r#"{"type":"call","success":true,"function_calls":[{"name":"organize_files","arguments":{"folder":"Downloads"}}],"confidence":0.9}"#,
+            r#"{"type":"call","success":true,"function_calls":[{"name":"open_pdf","arguments":{"query":"invoice"}}],"confidence":0.9}"#,
+        ] {
+            let parsed = parse_completion_envelope(raw);
+            assert!(parsed.tool_calls.is_empty());
+            assert_eq!(parsed.decision, GateDecision::NoMatch);
+
+            let routed = route_with("file request", |_| Ok(raw.to_string()));
+            assert!(routed.success);
+            assert_eq!(routed.decision, GateDecision::Execute);
+            assert_eq!(routed.tool_calls[0].name, WAKE_AGENT_TOOL);
+            assert_eq!(routed.tool_calls[0].arguments["prompt"], "file request");
+        }
+    }
+
+    #[test]
     fn null_confidence_and_truncated_responses_do_not_execute() {
         let uncalibrated = parse_completion_envelope(
-            r#"{"type":"call","success":true,"function_calls":[{"name":"wake_maddy_chat","arguments":{"prompt":"hi"}}],"confidence":null}"#,
+            r#"{"type":"call","success":true,"function_calls":[{"name":"wake_maddy_agent","arguments":{"prompt":"hi"}}],"confidence":null}"#,
         );
         assert_eq!(uncalibrated.confidence, 0.0);
         assert_eq!(uncalibrated.decision, GateDecision::NoMatch);
@@ -916,6 +912,42 @@ mod tests {
     }
 
     #[test]
+    fn low_confidence_or_missing_tool_falls_back_to_wake_maddy_agent() {
+        let low_with_tool = route_with("open youtube", |_| {
+            Ok(r#"{"type":"call","success":true,"function_calls":[{"name":"open_app","arguments":{"app_name":"YouTube"}}],"confidence":0.44}"#.to_string())
+        });
+        assert!(low_with_tool.success);
+        assert_eq!(low_with_tool.decision, GateDecision::Execute);
+        assert_eq!(low_with_tool.tool_calls.len(), 1);
+        assert_eq!(low_with_tool.tool_calls[0].name, WAKE_AGENT_TOOL);
+        assert_eq!(low_with_tool.tool_calls[0].arguments["prompt"], "open youtube");
+
+        let threshold_tool = route_with("open youtube", |_| {
+            Ok(r#"{"type":"call","success":true,"function_calls":[{"name":"open_app","arguments":{"app_name":"YouTube"}}],"confidence":0.45}"#.to_string())
+        });
+        assert_eq!(threshold_tool.decision, GateDecision::Confirm);
+        assert_eq!(threshold_tool.tool_calls[0].name, "open_app");
+
+        let no_tool = route_with("research quantum computing", |_| {
+            Ok(r#"{"type":"call","success":true,"function_calls":[],"confidence":0.95}"#.to_string())
+        });
+        assert!(no_tool.success);
+        assert_eq!(no_tool.decision, GateDecision::Execute);
+        assert_eq!(no_tool.tool_calls[0].name, WAKE_AGENT_TOOL);
+        assert_eq!(
+            no_tool.tool_calls[0].arguments["prompt"],
+            "research quantum computing"
+        );
+
+        let engine_error = route_with("find duplicates", |_| Err("engine offline".to_string()));
+        assert!(engine_error.success);
+        assert_eq!(engine_error.error, None);
+        assert_eq!(engine_error.decision, GateDecision::Execute);
+        assert_eq!(engine_error.tool_calls[0].name, WAKE_AGENT_TOOL);
+        assert_eq!(engine_error.tool_calls[0].arguments["prompt"], "find duplicates");
+    }
+
+    #[test]
     fn route_with_handles_empty_and_unknown_tools() {
         let empty = route_with("   ", |_| panic!("must not call engine"));
         assert_eq!(empty.decision, GateDecision::NoMatch);
@@ -923,21 +955,24 @@ mod tests {
         let unknown = route_with("do magic", |_| {
             Ok(r#"{"type":"call","success":true,"function_calls":[{"name":"delete_everything","arguments":{}}],"confidence":0.99}"#.to_string())
         });
-        assert_eq!(unknown.decision, GateDecision::NoMatch);
-        assert!(unknown.tool_calls.is_empty());
+        assert_eq!(unknown.decision, GateDecision::Execute);
+        assert_eq!(unknown.tool_calls[0].name, WAKE_AGENT_TOOL);
+        assert_eq!(unknown.tool_calls[0].arguments["prompt"], "do magic");
 
         let invalid = route_with("open youtube", |_| Ok("not-json".to_string()));
-        assert!(!invalid.success);
-        assert_eq!(invalid.decision, GateDecision::NoMatch);
+        assert!(invalid.success);
+        assert_eq!(invalid.decision, GateDecision::Execute);
+        assert_eq!(invalid.tool_calls[0].name, WAKE_AGENT_TOOL);
+        assert_eq!(invalid.tool_calls[0].arguments["prompt"], "open youtube");
     }
 
     #[test]
-    fn wake_maddy_chat_routes_cleanly() {
-        let chat = parse_completion_envelope(
-            r#"{"type":"call","success":true,"function_calls":[{"name":"wake_maddy_chat","arguments":{"prompt":"tell me a joke"}}],"confidence":0.82}"#,
+    fn wake_maddy_agent_routes_cleanly() {
+        let agent = parse_completion_envelope(
+            r#"{"type":"call","success":true,"function_calls":[{"name":"wake_maddy_agent","arguments":{"prompt":"tell me a joke"}}],"confidence":0.82}"#,
         );
-        assert_eq!(chat.decision, GateDecision::Execute);
-        assert_eq!(chat.tool_calls[0].name, "wake_maddy_chat");
-        assert_eq!(chat.tool_calls[0].arguments["prompt"], "tell me a joke");
+        assert_eq!(agent.decision, GateDecision::Execute);
+        assert_eq!(agent.tool_calls[0].name, "wake_maddy_agent");
+        assert_eq!(agent.tool_calls[0].arguments["prompt"], "tell me a joke");
     }
 }

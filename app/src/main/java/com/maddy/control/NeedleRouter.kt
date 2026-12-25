@@ -23,7 +23,9 @@ object NeedleRouter {
     private const val COPY_BUFFER_BYTES = 64 * 1024
 
     const val EXECUTE_THRESHOLD = 0.65
-    const val CONFIRM_THRESHOLD = 0.35
+    const val CONFIRM_THRESHOLD = 0.45
+    const val AGENT_FALLBACK_THRESHOLD = 0.45
+    const val AGENT_TOOL = "wake_maddy_agent"
 
     enum class GateDecision {
         EXECUTE,
@@ -277,8 +279,9 @@ object NeedleRouter {
 
     /**
      * Routes one transcribed/typed command through Needle 3 and applies
-     * confidence gating (`>= 0.65` execute, `0.35..0.64` confirm, `< 0.35` or
-     * empty -> no match).
+     * confidence gating (`>= 0.65` execute, `0.45..0.64` confirm). If Needle 3
+     * returns no tool or confidence `< 0.45`, the original text is routed to
+     * `wake_maddy_agent(prompt)` instead of failing.
      */
     fun route(command: String): RouteResult {
         val text = command.trim()
@@ -294,21 +297,9 @@ object NeedleRouter {
             )
         }
         if (!nativeLoaded) {
-            return RouteResult(
-                success = false,
-                confidence = 0.0,
-                decision = GateDecision.NO_MATCH,
-                toolCalls = emptyList(),
-                suppressedCalls = emptyList(),
-                reasoning = "",
-                rawJson = "",
-                error = nativeLoadError ?: "libmaddy_core.so is not loaded.",
-            )
-        }
-
-        val raw = runCatching { nativeRoute(text) }
-            .getOrElse { error ->
-                return RouteResult(
+            return fallbackToAgent(
+                text,
+                RouteResult(
                     success = false,
                     confidence = 0.0,
                     decision = GateDecision.NO_MATCH,
@@ -316,11 +307,51 @@ object NeedleRouter {
                     suppressedCalls = emptyList(),
                     reasoning = "",
                     rawJson = "",
-                    error = "Needle 3 call failed: ${error.message ?: error.toString()}",
+                    error = nativeLoadError ?: "libmaddy_core.so is not loaded.",
+                ),
+            )
+        }
+
+        val raw = runCatching { nativeRoute(text) }
+            .getOrElse { error ->
+                return fallbackToAgent(
+                    text,
+                    RouteResult(
+                        success = false,
+                        confidence = 0.0,
+                        decision = GateDecision.NO_MATCH,
+                        toolCalls = emptyList(),
+                        suppressedCalls = emptyList(),
+                        reasoning = "",
+                        rawJson = "",
+                        error = "Needle 3 call failed: ${error.message ?: error.toString()}",
+                    ),
                 )
             }
 
-        return parseRouteResult(raw)
+        return applyAgentFallback(parseRouteResult(raw), text)
+    }
+
+    private fun applyAgentFallback(result: RouteResult, text: String): RouteResult {
+        val noTool = result.toolCalls.isEmpty() || result.decision == GateDecision.NO_MATCH
+        if (!result.success || noTool || result.confidence < AGENT_FALLBACK_THRESHOLD) {
+            return fallbackToAgent(text, result)
+        }
+        return result
+    }
+
+    private fun fallbackToAgent(text: String, base: RouteResult?): RouteResult {
+        val arguments = JSONObject().put("prompt", text)
+        return RouteResult(
+            success = true,
+            confidence = base?.confidence ?: 0.0,
+            decision = GateDecision.EXECUTE,
+            toolCalls = listOf(ToolCall(name = AGENT_TOOL, arguments = arguments)),
+            suppressedCalls = base?.suppressedCalls ?: emptyList(),
+            reasoning = base?.reasoning?.takeIf { it.isNotBlank() } ?: "Fallback to $AGENT_TOOL",
+            rawJson = base?.rawJson ?: "",
+            error = null,
+        )
     }
 
     fun formatCall(call: ToolCall): String {
@@ -394,11 +425,18 @@ object NeedleRouter {
         val suppressedCalls = parseCalls(json.optJSONArray("suppressed_calls"))
         val reasoning = json.optString("reasoning")
 
-        val decision = when {
+        val computedDecision = when {
             !success || toolCalls.isEmpty() -> GateDecision.NO_MATCH
             confidence >= EXECUTE_THRESHOLD -> GateDecision.EXECUTE
             confidence >= CONFIRM_THRESHOLD -> GateDecision.CONFIRM
             else -> GateDecision.NO_MATCH
+        }
+        val wireDecision = json.optString("decision")
+            .takeIf { it.isNotBlank() }
+            ?.let { GateDecision.fromWire(it) }
+        val decision = when {
+            !success || toolCalls.isEmpty() -> GateDecision.NO_MATCH
+            else -> wireDecision ?: computedDecision
         }
 
         return RouteResult(
