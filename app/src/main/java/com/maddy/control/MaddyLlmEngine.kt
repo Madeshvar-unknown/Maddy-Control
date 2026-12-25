@@ -1,0 +1,148 @@
+package com.maddy.control
+
+import android.util.Log
+import java.io.File
+import java.util.concurrent.Executors
+
+/**
+ * Kotlin JNI bridge for the lazy-loaded in-process `llama.cpp` runtime
+ * (`libmaddy_llama.so`, built from `app/src/main/cpp/maddy_llama.cpp`).
+ *
+ * Weights are mapped read-only via `LLAMA_LOAD_MODE_MMAP` so idle RAM stays
+ * minimal when [unload] is called.
+ */
+object MaddyLlmEngine {
+
+    private const val TAG = "MaddyLlm"
+    const val DEFAULT_CONTEXT_SIZE = 2048
+    const val DEFAULT_THREADS = 4
+    const val DEFAULT_MAX_TOKENS = 512
+
+    /** Invoked from native C++ code for each complete UTF-8/UTF-16 token piece. */
+    fun interface TokenCallback {
+        fun onToken(token: String)
+    }
+
+    private val streamExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "MaddyLlamaStream").apply { isDaemon = true }
+    }
+
+    private val nativeLoaded: Boolean
+    private val nativeLoadError: String?
+
+    @Volatile private var modelLoaded = false
+    @Volatile private var currentModelPath: String? = null
+
+    init {
+        val result = runCatching { System.loadLibrary("maddy_llama") }
+        nativeLoaded = result.isSuccess
+        nativeLoadError = result.exceptionOrNull()?.let { it.message ?: it.toString() }
+        if (!nativeLoaded) {
+            Log.w(TAG, "libmaddy_llama.so unavailable: $nativeLoadError")
+        }
+    }
+
+    private external fun nativeLoadModel(modelPath: String, contextSize: Int, threads: Int): Boolean
+    private external fun nativeGenerateStream(
+        prompt: String,
+        maxTokens: Int,
+        callback: TokenCallback,
+    )
+    private external fun nativeStop()
+    private external fun nativeUnload()
+
+    fun isNativeAvailable(): Boolean = nativeLoaded
+
+    fun unavailableReason(): String? = nativeLoadError
+
+    fun isLoaded(): Boolean = modelLoaded
+
+    fun loadedModelPath(): String? = currentModelPath
+
+    /**
+     * Loads a `.gguf` model via `mmap`. Safe to call off the UI thread.
+     * Returns `true` when loaded and ready for generation.
+     */
+    fun loadModel(
+        modelPath: String,
+        contextSize: Int = DEFAULT_CONTEXT_SIZE,
+        threads: Int = DEFAULT_THREADS,
+    ): Boolean {
+        if (!nativeLoaded) {
+            Log.w(TAG, "loadModel skipped — native library unavailable: $nativeLoadError")
+            return false
+        }
+        val file = File(modelPath)
+        if (!file.isFile || file.length() <= 0L) {
+            Log.w(TAG, "loadModel skipped — file missing or empty: $modelPath")
+            return false
+        }
+        if (modelLoaded && currentModelPath == file.absolutePath) {
+            return true
+        }
+        val ok = runCatching {
+            nativeLoadModel(file.absolutePath, contextSize, threads)
+        }.getOrElse { error ->
+            Log.e(TAG, "nativeLoadModel failed: ${error.message}", error)
+            false
+        }
+        modelLoaded = ok
+        currentModelPath = if (ok) file.absolutePath else null
+        return ok
+    }
+
+    /**
+     * Streams tokens asynchronously on a dedicated background thread.
+     * Cancel an active stream with [stop].
+     */
+    fun generateStream(
+        prompt: String,
+        onToken: (String) -> Unit,
+    ) {
+        streamExecutor.execute {
+            generateStreamBlocking(prompt, DEFAULT_MAX_TOKENS, onToken)
+        }
+    }
+
+    /**
+     * Synchronous streaming decode for background agent loops that need to
+     * inspect the completed output for `<tool_call>` blocks.
+     */
+    fun generateStreamBlocking(
+        prompt: String,
+        maxTokens: Int = DEFAULT_MAX_TOKENS,
+        onToken: (String) -> Unit,
+    ): String {
+        if (!nativeLoaded || !modelLoaded) return ""
+        val builder = StringBuilder()
+        runCatching {
+            nativeGenerateStream(prompt, maxTokens) { token ->
+                builder.append(token)
+                onToken(token)
+            }
+        }.onFailure { error ->
+            Log.e(TAG, "nativeGenerateStream failed: ${error.message}", error)
+        }
+        return builder.toString()
+    }
+
+    /** Requests immediate cancellation of an in-flight generation. */
+    fun stop() {
+        if (!nativeLoaded) return
+        runCatching { nativeStop() }
+            .onFailure { Log.w(TAG, "nativeStop failed: ${it.message}") }
+    }
+
+    /** Cancels generation and frees the native model and context memory immediately. */
+    fun unload() {
+        if (!nativeLoaded) {
+            modelLoaded = false
+            currentModelPath = null
+            return
+        }
+        runCatching { nativeUnload() }
+            .onFailure { Log.w(TAG, "nativeUnload failed: ${it.message}") }
+        modelLoaded = false
+        currentModelPath = null
+    }
+}

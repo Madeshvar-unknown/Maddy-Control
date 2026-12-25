@@ -51,8 +51,15 @@ import kotlin.math.roundToInt
 class MainActivity : Activity() {
 
     private lateinit var actions: DeviceActions
+    private lateinit var agentManager: MaddyAgentManager
     private lateinit var modelDot: TextView
     private lateinit var modelText: TextView
+    private lateinit var agentDot: TextView
+    private lateinit var agentText: TextView
+    private lateinit var tabReflex: TextView
+    private lateinit var tabChat: TextView
+    private lateinit var stopAgentButton: TextView
+    private lateinit var unloadAgentButton: TextView
     private lateinit var wakeStatusText: TextView
     private lateinit var wakeDebugText: TextView
     private lateinit var inputView: EditText
@@ -64,6 +71,9 @@ class MainActivity : Activity() {
     private lateinit var debugHeader: TextView
     private lateinit var voiceChip: TextView
     private lateinit var wakeChip: TextView
+
+    private var onChatTab = false
+    private var streamingBubbleText: TextView? = null
 
     private lateinit var prefs: SharedPreferences
     private var voiceReplyOn = true
@@ -129,6 +139,7 @@ class MainActivity : Activity() {
         val message: String? = null,
         val toast: String? = null,
         val duplicateScan: NeedleRouter.DuplicateScan? = null,
+        val deferWakeFinish: Boolean = false,
     )
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -144,6 +155,7 @@ class MainActivity : Activity() {
         refreshWakeStatusFromPrefs()
         refreshWakeDebugFromPrefs()
         addBubble(LABEL_MADDY, "Ready. Tap the mic or type a command.")
+        initAgentManager()
         initNeedleRouter()
         storageAccessGranted = hasStorageAccess()
         main.post { promptForStorageAccessIfNeeded() }
@@ -176,6 +188,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        agentManager.onAppForegrounded()
         refreshWakeStatusFromPrefs()
         refreshWakeDebugFromPrefs()
         val granted = hasStorageAccess()
@@ -191,6 +204,7 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         resumed = false
+        agentManager.onAppBackgrounded()
         val dictationAborted = listening
         stopListening()
         // Dictation was cut short by leaving the app: return to wake sleep
@@ -215,6 +229,7 @@ class MainActivity : Activity() {
         stopSpeaking()
         tts?.shutdown()
         tts = null
+        agentManager.destroy()
         worker.shutdownNow()
         super.onDestroy()
     }
@@ -233,6 +248,14 @@ class MainActivity : Activity() {
         modelText = model.label
         showModelStatus(ready = false, label = "Needle 3 · Loading…")
         root.addView(model.view)
+
+        val agent = statusRow()
+        agentDot = agent.dot
+        agentText = agent.label
+        showAgentStatus(MaddyAgentManager.AgentState.IDLE, detail = null)
+        root.addView(agent.view)
+
+        root.addView(buildTabBar())
 
         wakeStatusText = TextView(this).apply {
             text = "Wake: off"
@@ -292,7 +315,7 @@ class MainActivity : Activity() {
             setTypeface(typeface, Typeface.BOLD)
         })
         titles.addView(TextView(this).apply {
-            text = "Phase 2 · Needle 3 router"
+            text = "Phase 3 · Needle 3 + 2B agent"
             setTextColor(getColor(R.color.text_secondary))
             textSize = 12f
         })
@@ -452,9 +475,87 @@ class MainActivity : Activity() {
             ).apply { bottomMargin = dp(6) }
         }
 
+    private fun buildTabBar(): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(2), 0, dp(6))
+        }
+
+        tabReflex = TextView(this).apply {
+            text = "Reflex"
+            textSize = 12f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setOnClickListener { selectTab(chat = false) }
+        }
+        tabChat = TextView(this).apply {
+            text = "Maddy Chat"
+            textSize = 12f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setOnClickListener { selectTab(chat = true) }
+        }
+        stopAgentButton = TextView(this).apply {
+            text = "Stop"
+            textSize = 11f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(getColor(R.color.danger))
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            visibility = View.GONE
+            setOnClickListener { agentManager.stopGeneration() }
+        }
+        unloadAgentButton = TextView(this).apply {
+            text = "Unload"
+            textSize = 11f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(getColor(R.color.text_secondary))
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            visibility = View.GONE
+            setOnClickListener { agentManager.unloadNow() }
+        }
+
+        val tabParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { marginEnd = dp(6) }
+        row.addView(tabReflex, tabParams)
+        row.addView(tabChat, tabParams)
+        row.addView(View(this), LinearLayout.LayoutParams(0, 0, 1f))
+        row.addView(stopAgentButton)
+        row.addView(unloadAgentButton)
+        styleTabs()
+        return row
+    }
+
+    private fun selectTab(chat: Boolean) {
+        onChatTab = chat
+        styleTabs()
+        if (chat) {
+            agentManager.onChatTabOpened()
+        }
+    }
+
+    private fun styleTabs() {
+        if (!::tabReflex.isInitialized || !::tabChat.isInitialized) return
+        val activeColor = getColor(R.color.accent)
+        val inactiveColor = getColor(R.color.text_secondary)
+        val surface = getColor(R.color.surface)
+
+        listOf(tabReflex to !onChatTab, tabChat to onChatTab).forEach { (tab, active) ->
+            val color = if (active) activeColor else inactiveColor
+            tab.setTextColor(color)
+            tab.background = GradientDrawable().apply {
+                setColor(surface)
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(1), color)
+            }
+        }
+    }
+
     /** Appends one labelled bubble ("You · 12:04" / "Maddy · 12:04"). */
-    private fun addBubble(who: String, message: String) {
-        if (!::chatContainer.isInitialized) return
+    private fun addBubble(who: String, message: String): TextView? {
+        if (!::chatContainer.isInitialized) return null
         val isUser = who == LABEL_YOU
         val body = message.trim().ifEmpty { "…" }
 
@@ -479,14 +580,15 @@ class MainActivity : Activity() {
             letterSpacing = 0.06f
         })
 
-        bubble.addView(TextView(this).apply {
+        val bodyView = TextView(this).apply {
             text = body
             setTextColor(getColor(R.color.text_primary))
             textSize = 15f
             setLineSpacing(0f, 1.15f)
             setTextIsSelectable(true)
             maxWidth = resources.displayMetrics.widthPixels - dp(120)
-        })
+        }
+        bubble.addView(bodyView)
 
         row.addView(
             bubble,
@@ -497,6 +599,7 @@ class MainActivity : Activity() {
         )
         chatContainer.addView(row)
         scrollChatToBottom()
+        return bodyView
     }
 
     private fun scrollChatToBottom() {
@@ -510,6 +613,88 @@ class MainActivity : Activity() {
 
     private fun clock(): String =
         SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+
+    // -----------------------------------------------------------------------
+    // Tier 2: Lazy-loaded 2B GGUF Agent lifecycle & streaming callbacks.
+    // -----------------------------------------------------------------------
+
+    private fun initAgentManager() {
+        agentManager = MaddyAgentManager(
+            context = this,
+            actions = actions,
+            listener = object : MaddyAgentManager.Listener {
+                override fun onStateChanged(state: MaddyAgentManager.AgentState, detail: String?) {
+                    showAgentStatus(state, detail)
+                }
+
+                override fun onStreamStart() {
+                    if (::stopAgentButton.isInitialized) stopAgentButton.visibility = View.VISIBLE
+                    streamingBubbleText = addBubble(LABEL_MADDY, "…")
+                }
+
+                override fun onStreamToken(delta: String, fullText: String) {
+                    val target = streamingBubbleText ?: addBubble(LABEL_MADDY, fullText).also {
+                        streamingBubbleText = it
+                    }
+                    target?.text = fullText
+                    scrollChatToBottom()
+                }
+
+                override fun onStreamComplete(finalText: String) {
+                    if (::stopAgentButton.isInitialized) stopAgentButton.visibility = View.GONE
+                    val target = streamingBubbleText
+                    if (target != null) {
+                        target.text = finalText
+                        streamingBubbleText = null
+                    } else {
+                        addBubble(LABEL_MADDY, finalText)
+                    }
+                    scrollChatToBottom()
+                    val spoke = speak(finalText)
+                    if (wakeSessionActive) {
+                        if (voiceReplyOn && spoke) {
+                            awaitingReplySpeech = true
+                        } else {
+                            finishWakeSession()
+                        }
+                    }
+                }
+
+                override fun onStatusMessage(message: String) {
+                    log(message)
+                    addBubble(LABEL_MADDY, message)
+                    if (!MaddyLlmEngine.isLoaded() && ::stopAgentButton.isInitialized) {
+                        stopAgentButton.visibility = View.GONE
+                        finishWakeSession()
+                    }
+                }
+
+                override fun onDuplicatesFound(scan: NeedleRouter.DuplicateScan) {
+                    showDuplicatePreview(scan)
+                }
+            },
+        )
+    }
+
+    private fun showAgentStatus(state: MaddyAgentManager.AgentState, detail: String?) {
+        if (!::agentDot.isInitialized || !::agentText.isInitialized) return
+        val color = when (state) {
+            MaddyAgentManager.AgentState.LOADED -> getColor(R.color.accent)
+            MaddyAgentManager.AgentState.LOADING -> getColor(R.color.text_primary)
+            MaddyAgentManager.AgentState.NO_MODEL -> getColor(R.color.danger)
+            MaddyAgentManager.AgentState.IDLE -> getColor(R.color.text_secondary)
+        }
+        agentDot.setTextColor(color)
+        agentText.setTextColor(color)
+        agentText.text = "2B Agent · ${state.badge}"
+        if (::unloadAgentButton.isInitialized) {
+            unloadAgentButton.visibility =
+                if (state == MaddyAgentManager.AgentState.LOADED) View.VISIBLE else View.GONE
+        }
+        if (!detail.isNullOrBlank()) {
+            log("2B Agent: $detail")
+        }
+    }
 
     // -----------------------------------------------------------------------
     // Needle 3 initialization and status.
@@ -1023,6 +1208,11 @@ class MainActivity : Activity() {
         inputView.setText("")
         addBubble(LABEL_YOU, text)
 
+        if (onChatTab) {
+            agentManager.submitPrompt(text)
+            return
+        }
+
         worker.execute {
             if (!NeedleRouter.isReady()) {
                 val init = NeedleRouter.ensureInitialized(this)
@@ -1187,10 +1377,14 @@ class MainActivity : Activity() {
             }
             "wake_maddy_agent" -> {
                 val prompt = call.arguments.optString("prompt").trim()
+                main.post {
+                    selectTab(chat = true)
+                    agentManager.submitPrompt(prompt)
+                }
                 Outcome(
-                    log = "${call.name}($prompt) [$scoreText] -> $AGENT_COMING_SOON",
-                    message = AGENT_COMING_SOON,
-                    toast = AGENT_COMING_SOON,
+                    log = "${call.name}($prompt) [$scoreText] -> waking 2B agent",
+                    message = null,
+                    deferWakeFinish = true,
                 )
             }
             else -> Outcome(
@@ -1213,7 +1407,7 @@ class MainActivity : Activity() {
         if (scan != null && scan.ok && scan.groups.isNotEmpty()) {
             showDuplicatePreview(scan)
         }
-        if (wakeSessionActive) {
+        if (wakeSessionActive && !outcome.deferWakeFinish) {
             if (voiceReplyOn && spoke) {
                 awaitingReplySpeech = true
             } else {
@@ -1388,7 +1582,6 @@ class MainActivity : Activity() {
     private companion object {
         const val TAG = "MaddyControl"
         const val NO_MATCH_MESSAGE = "No matching tool"
-        const val AGENT_COMING_SOON = "Maddy agent coming in Phase 3"
 
         const val PREFS = "maddy_prefs"
         const val KEY_VOICE_REPLY = "voice_reply"

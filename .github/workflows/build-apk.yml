@@ -32,7 +32,15 @@ jobs:
       - name: Install SDK packages and NDK
         run: |
           yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager --install "platforms;android-35" "build-tools;36.0.0" "ndk;$NDK_VERSION"
+          sdkmanager --install "platforms;android-35" "build-tools;36.0.0" "ndk;$NDK_VERSION" "cmake;3.22.1"
+
+      - name: Clone llama.cpp (pinned b13709)
+        run: |
+          mkdir -p third_party
+          if [ ! -d third_party/llama.cpp ]; then
+            git clone --depth 1 --branch b13709 https://github.com/ggml-org/llama.cpp.git third_party/llama.cpp
+          fi
+          git -C third_party/llama.cpp rev-parse --short HEAD
 
       - name: Set up Python
         uses: actions/setup-python@v5

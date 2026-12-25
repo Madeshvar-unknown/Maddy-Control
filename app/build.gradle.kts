@@ -13,10 +13,35 @@ android {
         versionCode = 1
         versionName = "0.1"
 
-        // The target device is an arm64-only phone. This has no effect on a pure-Kotlin
-        // APK today, but guarantees any future native dependency stays arm64-v8a only.
+        // The target device is an arm64-only phone. Guarantees native libs stay arm64-v8a only.
         ndk {
             abiFilters += "arm64-v8a"
+        }
+
+        externalNativeBuild {
+            cmake {
+                abiFilters += "arm64-v8a"
+                cppFlags += "-std=c++17"
+                arguments += listOf(
+                    "-DGGML_CPU_KLEIDIAI=ON",
+                    "-DGGML_NATIVE=OFF",
+                    "-DGGML_OPENMP=OFF",
+                    "-DGGML_LLAMAFILE=OFF",
+                    "-DLLAMA_OPENSSL=OFF",
+                    "-DLLAMA_BUILD_TESTS=OFF",
+                    "-DLLAMA_BUILD_EXAMPLES=OFF",
+                    "-DLLAMA_BUILD_TOOLS=OFF",
+                    "-DLLAMA_BUILD_SERVER=OFF",
+                    "-DLLAMA_BUILD_COMMON=OFF",
+                    "-DBUILD_SHARED_LIBS=OFF",
+                )
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
         }
     }
 

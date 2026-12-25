@@ -109,6 +109,19 @@ object NeedleRouter {
         val error: String? = null,
     )
 
+    data class PdfMatch(
+        val path: String,
+        val filename: String,
+        val folder: String,
+    )
+
+    data class PdfSearchResult(
+        val ok: Boolean,
+        val query: String,
+        val matches: List<PdfMatch>,
+        val error: String? = null,
+    )
+
     private val nativeLoadError: String?
     private val nativeLoaded: Boolean
 
@@ -131,6 +144,7 @@ object NeedleRouter {
     private external fun nativeOrganizeFiles(folder: String): String
     private external fun nativeIndexPdfs(dbPath: String): String
     private external fun nativeOpenPdf(dbPath: String, query: String): String
+    private external fun nativeSearchPdfs(dbPath: String, query: String): String
 
     fun getModelFile(context: Context): File = File(context.applicationContext.filesDir, MODEL_ASSET)
 
@@ -229,6 +243,30 @@ object NeedleRouter {
                 )
             }
         return parsePdfOpenResult(raw)
+    }
+
+    fun searchPdfs(context: Context, query: String): PdfSearchResult =
+        searchPdfsAt(getPdfIndexFile(context).absolutePath, query)
+
+    fun searchPdfsAt(dbPath: String, query: String): PdfSearchResult {
+        if (!nativeLoaded) {
+            return PdfSearchResult(
+                ok = false,
+                query = query,
+                matches = emptyList(),
+                error = nativeLoadError ?: "libmaddy_core.so is not loaded.",
+            )
+        }
+        val raw = runCatching { nativeSearchPdfs(dbPath, query) }
+            .getOrElse { error ->
+                return PdfSearchResult(
+                    ok = false,
+                    query = query,
+                    matches = emptyList(),
+                    error = "PDF search failed: ${error.message ?: error}",
+                )
+            }
+        return parsePdfSearchResult(raw, query)
     }
 
     fun isReady(): Boolean =
@@ -572,6 +610,37 @@ object NeedleRouter {
             path = json.nullableString("path"),
             filename = json.nullableString("filename"),
             folder = json.nullableString("folder"),
+            error = json.nullableString("error"),
+        )
+    }
+
+    private fun parsePdfSearchResult(raw: String, fallbackQuery: String): PdfSearchResult {
+        val json = runCatching { JSONObject(raw.ifBlank { "{}" }) }.getOrNull()
+            ?: return PdfSearchResult(
+                ok = false,
+                query = fallbackQuery,
+                matches = emptyList(),
+                error = "Native PDF search returned invalid JSON.",
+            )
+        val matches = buildList {
+            val array = json.optJSONArray("matches") ?: return@buildList
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                val path = item.optString("path").trim()
+                if (path.isEmpty()) continue
+                add(
+                    PdfMatch(
+                        path = path,
+                        filename = item.optString("filename").ifBlank { File(path).name },
+                        folder = item.optString("folder"),
+                    ),
+                )
+            }
+        }
+        return PdfSearchResult(
+            ok = json.optBoolean("ok", false),
+            query = json.optString("query").ifBlank { fallbackQuery },
+            matches = matches,
             error = json.nullableString("error"),
         )
     }

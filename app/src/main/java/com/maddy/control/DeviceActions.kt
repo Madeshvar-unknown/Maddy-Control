@@ -40,6 +40,12 @@ class DeviceActions(context: Context) {
         val scan: NeedleRouter.DuplicateScan?,
     )
 
+    /** Result of `search_pdfs(query)` returning matching PDF entries from FTS5. */
+    data class PdfSearch(
+        val report: ActionReport,
+        val matches: List<NeedleRouter.PdfMatch>,
+    )
+
     /** Result of `open_settings(section, action)`. */
     data class SettingsReport(
         val ok: Boolean,
@@ -735,6 +741,135 @@ class DeviceActions(context: Context) {
                 ok = false,
                 log = "open_pdf($wanted): no PDF viewer for $path",
                 message = "Found $label, but no PDF viewer could open it.",
+            )
+        }
+    }
+
+    /**
+     * Searches the SQLite FTS5 PDF index for [query] and returns matching paths
+     * (rebuilding the index once when empty or no match is found).
+     */
+    fun searchPdfs(query: String): PdfSearch {
+        val wanted = query.trim().trim('"', '\'').trim()
+        if (wanted.isEmpty()) {
+            return PdfSearch(
+                ActionReport(
+                    ok = false,
+                    log = "search_pdfs: empty query",
+                    message = "Tell me which PDF to search for.",
+                ),
+                matches = emptyList(),
+            )
+        }
+        if (!hasStorageAccess()) {
+            return PdfSearch(
+                ActionReport(
+                    ok = false,
+                    log = "search_pdfs($wanted): MANAGE_EXTERNAL_STORAGE not granted",
+                    message = "All files access is needed to search your PDFs.",
+                ),
+                matches = emptyList(),
+            )
+        }
+
+        val dbFile = NeedleRouter.getPdfIndexFile(appContext)
+        val dbPath = dbFile.absolutePath
+        if (!dbFile.isFile || dbFile.length() == 0L) {
+            val index = NeedleRouter.indexPdfsAt(dbPath)
+            if (!index.ok) {
+                val error = index.error ?: "index failed"
+                return PdfSearch(
+                    ActionReport(
+                        ok = false,
+                        log = "search_pdfs($wanted): PDF index failed · $error",
+                        message = "Couldn't index PDFs: $error",
+                    ),
+                    matches = emptyList(),
+                )
+            }
+        }
+
+        var result = NeedleRouter.searchPdfsAt(dbPath, wanted)
+        if (!result.ok) {
+            val error = result.error ?: "search failed"
+            return PdfSearch(
+                ActionReport(
+                    ok = false,
+                    log = "search_pdfs($wanted): search failed · $error",
+                    message = "Couldn't search PDFs: $error",
+                ),
+                matches = emptyList(),
+            )
+        }
+        if (result.matches.isEmpty()) {
+            val refreshed = NeedleRouter.indexPdfsAt(dbPath)
+            if (refreshed.ok) {
+                result = NeedleRouter.searchPdfsAt(dbPath, wanted)
+            }
+        }
+
+        return if (result.matches.isEmpty()) {
+            PdfSearch(
+                ActionReport(
+                    ok = true,
+                    log = "search_pdfs($wanted): 0 matches",
+                    message = "No PDFs found matching \"$wanted\".",
+                ),
+                matches = emptyList(),
+            )
+        } else {
+            val names = result.matches.take(3).joinToString(", ") { it.filename }
+            PdfSearch(
+                ActionReport(
+                    ok = true,
+                    log = "search_pdfs($wanted): ${result.matches.size} match(es)",
+                    message = "Found ${result.matches.size} PDF(s): $names.",
+                ),
+                matches = result.matches,
+            )
+        }
+    }
+
+    /** Opens a specific PDF [path] inside shared storage through FileProvider + ACTION_VIEW. */
+    fun openPdfByPath(path: String): ActionReport {
+        val wanted = path.trim().trim('"', '\'').trim()
+        if (wanted.isEmpty()) {
+            return ActionReport(
+                ok = false,
+                log = "open_pdf: empty path",
+                message = "No PDF path was provided.",
+            )
+        }
+        if (!hasStorageAccess()) {
+            return ActionReport(
+                ok = false,
+                log = "open_pdf($wanted): MANAGE_EXTERNAL_STORAGE not granted",
+                message = "All files access is needed to open PDFs.",
+            )
+        }
+        val root = runCatching { Environment.getExternalStorageDirectory().canonicalFile }.getOrNull()
+        val file = runCatching { File(wanted).canonicalFile }.getOrNull()
+        if (root == null || file == null ||
+            !file.path.startsWith(root.path + File.separator) ||
+            !file.isFile
+        ) {
+            return ActionReport(
+                ok = false,
+                log = "open_pdf($wanted): invalid or missing path",
+                message = "I couldn't find that PDF file.",
+            )
+        }
+        return if (openPdfWithFileProvider(file.absolutePath)) {
+            ActionReport(
+                ok = true,
+                log = "open_pdf(${file.absolutePath}) -> opened",
+                message = "Opening ${file.name}.",
+            )
+        } else {
+            ActionReport(
+                ok = false,
+                log = "open_pdf(${file.absolutePath}): no PDF viewer",
+                message = "Found ${file.name}, but no PDF viewer could open it.",
             )
         }
     }

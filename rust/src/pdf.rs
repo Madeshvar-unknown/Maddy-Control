@@ -35,6 +35,22 @@ pub struct PdfOpenReport {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PdfMatch {
+    pub path: String,
+    pub filename: String,
+    pub folder: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PdfSearchReport {
+    pub ok: bool,
+    pub query: String,
+    pub matches: Vec<PdfMatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// JNI bridge entrypoint: indexes PDFs under the phone's shared storage.
 pub fn index_pdfs_json(db_path: &str) -> String {
     let report = index_pdfs(Path::new(STORAGE_ROOT), db_path);
@@ -44,6 +60,12 @@ pub fn index_pdfs_json(db_path: &str) -> String {
 /// JNI bridge entrypoint: returns the best PDF match for a spoken query.
 pub fn open_pdf_json(db_path: &str, query: &str) -> String {
     let report = open_pdf(db_path, query);
+    serialize_or_error(&report)
+}
+
+/// JNI bridge entrypoint: returns up to 10 ranked PDF matches for the 2B agent.
+pub fn search_pdfs_json(db_path: &str, query: &str) -> String {
+    let report = search_pdfs(db_path, query, 10);
     serialize_or_error(&report)
 }
 
@@ -201,6 +223,84 @@ fn collect_pdfs(dir: &Path, out: &mut Vec<(String, String, String)>) {
             let full_path = path.to_string_lossy().into_owned();
             out.push((filename, folder, full_path));
         }
+    }
+}
+
+pub fn search_pdfs(db_path: &str, query: &str, limit: usize) -> PdfSearchReport {
+    let trimmed = query.trim().trim_matches('"').trim_matches('\'').trim();
+    if trimmed.is_empty() {
+        return PdfSearchReport {
+            ok: false,
+            query: String::new(),
+            matches: Vec::new(),
+            error: Some("empty PDF query".to_string()),
+        };
+    }
+
+    let terms = search_terms(trimmed);
+    if terms.is_empty() {
+        return PdfSearchReport {
+            ok: true,
+            query: trimmed.to_string(),
+            matches: Vec::new(),
+            error: None,
+        };
+    }
+
+    let conn = match open_db(db_path) {
+        Ok(conn) => conn,
+        Err(error) => {
+            return PdfSearchReport {
+                ok: false,
+                query: trimmed.to_string(),
+                matches: Vec::new(),
+                error: Some(error),
+            }
+        }
+    };
+
+    let max_results = limit.max(1);
+    let mut matches = Vec::new();
+    for op in ["AND", "OR"] {
+        let expression = fts_match_expression(&terms, op);
+        match run_search(&conn, &expression) {
+            Ok(rows) => {
+                for (filename, folder, path) in rows {
+                    if !Path::new(&path).is_file() {
+                        continue;
+                    }
+                    if matches.iter().any(|m: &PdfMatch| m.path == path) {
+                        continue;
+                    }
+                    matches.push(PdfMatch {
+                        path,
+                        filename,
+                        folder,
+                    });
+                    if matches.len() >= max_results {
+                        break;
+                    }
+                }
+                if !matches.is_empty() {
+                    break;
+                }
+            }
+            Err(error) => {
+                return PdfSearchReport {
+                    ok: false,
+                    query: trimmed.to_string(),
+                    matches: Vec::new(),
+                    error: Some(error),
+                }
+            }
+        }
+    }
+
+    PdfSearchReport {
+        ok: true,
+        query: trimmed.to_string(),
+        matches,
+        error: None,
     }
 }
 
@@ -461,6 +561,30 @@ mod tests {
         let result = open_pdf(db_path.to_str().unwrap(), "gone");
         assert!(result.ok);
         assert!(!result.found);
+    }
+
+    #[test]
+    fn search_pdfs_returns_multiple_ranked_existing_matches() {
+        let temp = TempDir::new("search");
+        let root = temp.path().join("storage");
+        let db_path = temp.path().join("pdf_index.db");
+
+        write(&root.join("Documents/Tax Invoice March.pdf"));
+        write(&root.join("Documents/Tax Invoice April.pdf"));
+        let deleted = root.join("Documents/Tax Invoice Deleted.pdf");
+        write(&deleted);
+        write(&root.join("Download/Boarding Pass.pdf"));
+
+        assert!(index_pdfs(&root, db_path.to_str().unwrap()).ok);
+        fs::remove_file(&deleted).expect("remove deleted pdf");
+
+        let report = search_pdfs(db_path.to_str().unwrap(), "tax invoice", 5);
+        assert!(report.ok, "error: {:?}", report.error);
+        assert_eq!(report.matches.len(), 2);
+        assert!(report
+            .matches
+            .iter()
+            .all(|m| m.filename.starts_with("Tax Invoice")));
     }
 
     #[test]

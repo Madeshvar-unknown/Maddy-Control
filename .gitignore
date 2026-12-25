@@ -12,6 +12,9 @@ app/src/main/assets/embedding_model.onnx
 cactus_android/
 app/src/main/assets/needle3.cact
 
+# Pinned llama.cpp source (cloned by CI)
+third_party/llama.cpp/
+
 # Rust
 rust/target/
 # cargo-ndk output; CI (and `cargo ndk`) regenerate these from rust/
