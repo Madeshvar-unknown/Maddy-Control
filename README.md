@@ -29,13 +29,14 @@ to `cactus_load`.
 
 ### Tools
 
-- `open_app(app_name: String)`
+- `open_app(app_name: String)` — launches an installed app; regex `triggers` exclude Settings, PDF, Wi-Fi, and Bluetooth phrases so those route to their dedicated tools.
 - `find_duplicates(folder: String = "Downloads")` — Rust `blake3` staged scan (size → 4 KB pre-hash → full hash); Kotlin shows a checkbox preview and only deletes files the user selects.
 - `organize_files(folder: String = "Downloads")` — Rust organizer moves loose files into `Documents/`, `Images/`, `Videos/`, `Archives/`, and `APKs/`.
 - `open_pdf(query: String)` — Rust SQLite FTS5 index in `filesDir/pdf_index.db` (`filename` + parent folder path); opens the best match through `FileProvider` + `ACTION_VIEW` (`application/pdf`).
-- `open_settings(section: String, action: String = "open")` (`developer`, `usb_debugging`, `wifi`, `bluetooth`, `display`)
-  - `wifi` uses `Settings.Panel.ACTION_WIFI` on Android 10+.
+- `open_settings(section: String, action: String = "open")` (`developer`, `usb_debugging`, `display`)
   - `usb_debugging` with `on` / `off` writes `Settings.Global.ADB_ENABLED` directly when `WRITE_SECURE_SETTINGS` is granted (for example via `adb shell pm grant com.maddy.control android.permission.WRITE_SECURE_SETTINGS`), otherwise it opens Developer Options directly. No Accessibility Service is used.
+- `set_wifi(state: "on" | "off")` — opens `Settings.Panel.ACTION_WIFI` on Android 10+, falling back to `Settings.ACTION_WIFI_SETTINGS`.
+- `set_bluetooth(state: "on" | "off")` — for `on`, launches `BluetoothAdapter.ACTION_REQUEST_ENABLE` (requires `BLUETOOTH_CONNECT` on Android 12+, requested at runtime) with Bluetooth settings fallback; for `off`, opens `Settings.ACTION_BLUETOOTH_SETTINGS`.
 - `wake_maddy_chat(prompt: String)` (stubbed: shows `"Maddy Chat mode coming in Phase 3"`)
 
 `MANAGE_EXTERNAL_STORAGE` ("All files access") is checked and prompted on launch and before any file tool runs. On first use, `open_pdf` builds the PDF FTS5 index and refreshes it once when a query misses.

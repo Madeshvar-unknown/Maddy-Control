@@ -1,6 +1,8 @@
 package com.maddy.control
 
 import android.Manifest
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -340,6 +342,96 @@ class DeviceActions(context: Context) {
         )
     }
 
+    /** Performs `set_wifi(state)` via the Wi-Fi panel (Android 10+), falling back to Wi-Fi settings. */
+    fun setWifi(state: String): SettingsReport {
+        val target = if (normalizeSettingsAction(state) == "off") "off" else "on"
+        val intents = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                add(Intent(Settings.Panel.ACTION_WIFI))
+            }
+            add(Intent(Settings.ACTION_WIFI_SETTINGS))
+        }
+        val opened = startFirstIntent(intents)
+        return SettingsReport(
+            ok = opened,
+            direct = false,
+            method = if (opened) "intent" else "error",
+            message = if (opened) {
+                "Opening Wi-Fi settings to turn Wi-Fi $target."
+            } else {
+                "Couldn't open Wi-Fi settings."
+            },
+        )
+    }
+
+    /**
+     * Performs `set_bluetooth(state)`. Turning Bluetooth on requests the system enable
+     * dialog (requiring BLUETOOTH_CONNECT on Android 12+); turning it off opens
+     * Bluetooth settings because apps cannot disable Bluetooth directly.
+     */
+    fun setBluetooth(state: String): SettingsReport {
+        val target = if (normalizeSettingsAction(state) == "off") "off" else "on"
+        if (target == "on") {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                appContext.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                return SettingsReport(
+                    ok = false,
+                    direct = false,
+                    method = "permission",
+                    message = "Bluetooth permission is needed to turn Bluetooth on.",
+                )
+            }
+            val adapter = (appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+            if (adapter == null) {
+                return SettingsReport(
+                    ok = false,
+                    direct = false,
+                    method = "error",
+                    message = "This device has no Bluetooth adapter.",
+                )
+            }
+            val opened = startFirstIntent(
+                listOf(
+                    Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE),
+                    Intent(Settings.ACTION_BLUETOOTH_SETTINGS),
+                ),
+            )
+            return SettingsReport(
+                ok = opened,
+                direct = false,
+                method = if (opened) "intent" else "error",
+                message = if (opened) {
+                    "Opening the Bluetooth enable prompt."
+                } else {
+                    "Couldn't open Bluetooth settings."
+                },
+            )
+        }
+
+        val opened = startFirstIntent(listOf(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)))
+        return SettingsReport(
+            ok = opened,
+            direct = false,
+            method = if (opened) "intent" else "error",
+            message = if (opened) {
+                "Opening Bluetooth settings to turn Bluetooth off."
+            } else {
+                "Couldn't open Bluetooth settings."
+            },
+        )
+    }
+
+    private fun startFirstIntent(intents: List<Intent>): Boolean {
+        for (intent in intents) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val started = runCatching { appContext.startActivity(intent) }.isSuccess
+            if (started) return true
+        }
+        return false
+    }
+
     private fun hasWriteSecureSettings(): Boolean =
         appContext.checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) ==
             PackageManager.PERMISSION_GRANTED
@@ -400,12 +492,7 @@ class DeviceActions(context: Context) {
             else -> listOf(Intent(Settings.ACTION_SETTINGS))
         }
 
-        for (intent in intents) {
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            val started = runCatching { appContext.startActivity(intent) }.isSuccess
-            if (started) return true
-        }
-        return false
+        return startFirstIntent(intents)
     }
 
     // -----------------------------------------------------------------------

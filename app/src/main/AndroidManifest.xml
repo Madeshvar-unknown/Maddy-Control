@@ -31,6 +31,12 @@
          to toggle USB debugging directly without any Accessibility Service. -->
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
 
+    <!-- Bluetooth: legacy permission for API 26-30, runtime BLUETOOTH_CONNECT on Android 12+. -->
+    <uses-permission
+        android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+
     <uses-feature
         android:name="android.hardware.camera"
         android:required="false" />

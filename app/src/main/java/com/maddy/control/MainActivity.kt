@@ -1002,6 +1002,9 @@ class MainActivity : Activity() {
                     addBubble(LABEL_MADDY, "All files access is needed for file tools.")
                 }
             }
+            REQUEST_BLUETOOTH -> {
+                log(if (granted) "Bluetooth permission granted." else "Bluetooth permission denied.")
+            }
         }
     }
 
@@ -1112,23 +1115,37 @@ class MainActivity : Activity() {
     }
 
     private fun executeToolCall(call: NeedleRouter.ToolCall, confidence: Double) {
+        val scoreText = String.format(Locale.US, "%.2f", confidence)
         if (call.name in FILE_TOOLS && !hasStorageAccess()) {
             promptForStorageAccessIfNeeded()
             val summary = NeedleRouter.formatCall(call)
             finishWithReply(
                 Outcome(
-                    log = "${call.name}: MANAGE_EXTERNAL_STORAGE required",
+                    log = "${call.name} [$scoreText]: MANAGE_EXTERNAL_STORAGE required",
                     message = "All files access is needed to run $summary. Grant it in Settings, then try again.",
                 ),
             )
             return
         }
-        val scoreText = String.format(Locale.US, "%.2f", confidence)
+        val btState = call.arguments.optString("state").trim().lowercase(Locale.US)
+        if (call.name == "set_bluetooth" && btState != "off" &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            !hasPermission(Manifest.permission.BLUETOOTH_CONNECT)
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.BLUETOOTH_CONNECT), REQUEST_BLUETOOTH)
+            finishWithReply(
+                Outcome(
+                    log = "${call.name} [$scoreText]: BLUETOOTH_CONNECT required",
+                    message = "Allow the Bluetooth permission, then try again.",
+                ),
+            )
+            return
+        }
         worker.execute {
             val outcome = runCatching { dispatchTool(call, scoreText) }
                 .getOrElse { error ->
                     Outcome(
-                        log = "${call.name} failed: ${error.message}",
+                        log = "${call.name} [$scoreText] failed: ${error.message}",
                         message = "Action failed: ${error.message}",
                     )
                 }
@@ -1144,12 +1161,12 @@ class MainActivity : Activity() {
                 if (launch.launched) {
                     val label = launch.label?.takeIf { it.isNotBlank() } ?: appName
                     Outcome(
-                        log = "open_app($appName) [$scoreText] -> ${launch.packageName}",
+                        log = "${call.name}($appName) [$scoreText] -> ${launch.packageName}",
                         message = "Opening $label.",
                     )
                 } else {
                     Outcome(
-                        log = "open_app($appName) [$scoreText] -> false",
+                        log = "${call.name}($appName) [$scoreText] -> false",
                         message = "I couldn't find an app named \"$appName\".",
                     )
                 }
@@ -1158,7 +1175,7 @@ class MainActivity : Activity() {
                 val folder = call.arguments.optString("folder", "Downloads").ifBlank { "Downloads" }
                 val search = actions.findDuplicates(folder)
                 Outcome(
-                    log = "${search.report.log} [$scoreText]",
+                    log = "${call.name}($folder) [$scoreText] -> ${search.report.log}",
                     message = search.report.message,
                     duplicateScan = search.scan,
                 )
@@ -1166,24 +1183,46 @@ class MainActivity : Activity() {
             "organize_files" -> {
                 val folder = call.arguments.optString("folder", "Downloads").ifBlank { "Downloads" }
                 val report = actions.organizeFiles(folder)
-                Outcome(log = "${report.log} [$scoreText]", message = report.message)
+                Outcome(
+                    log = "${call.name}($folder) [$scoreText] -> ${report.log}",
+                    message = report.message,
+                )
             }
             "open_pdf" -> {
                 val query = call.arguments.optString("query").trim()
                 val report = actions.openPdf(query)
-                Outcome(log = "${report.log} [$scoreText]", message = report.message)
+                Outcome(
+                    log = "${call.name}($query) [$scoreText] -> ${report.log}",
+                    message = report.message,
+                )
             }
             "open_settings" -> {
                 val section = call.arguments.optString("section").trim()
                 val action = call.arguments.optString("action", "open").ifBlank { "open" }
                 val result = actions.openSettings(section, action)
                 Outcome(
-                    log = "open_settings($section, action=$action) [$scoreText] -> ${result.method}: ${result.message}",
+                    log = "${call.name}($section, action=$action) [$scoreText] -> ${result.method}: ${result.message}",
+                    message = result.message,
+                )
+            }
+            "set_wifi" -> {
+                val state = call.arguments.optString("state", "on").trim().ifBlank { "on" }
+                val result = actions.setWifi(state)
+                Outcome(
+                    log = "${call.name}($state) [$scoreText] -> ${result.method}: ${result.message}",
+                    message = result.message,
+                )
+            }
+            "set_bluetooth" -> {
+                val state = call.arguments.optString("state", "on").trim().ifBlank { "on" }
+                val result = actions.setBluetooth(state)
+                Outcome(
+                    log = "${call.name}($state) [$scoreText] -> ${result.method}: ${result.message}",
                     message = result.message,
                 )
             }
             "wake_maddy_chat" -> Outcome(
-                log = "wake_maddy_chat [$scoreText] -> $CHAT_COMING_SOON",
+                log = "${call.name} [$scoreText] -> $CHAT_COMING_SOON",
                 message = CHAT_COMING_SOON,
                 toast = CHAT_COMING_SOON,
             )
@@ -1392,6 +1431,7 @@ class MainActivity : Activity() {
         const val REQUEST_AUDIO = 101
         const val REQUEST_WAKE_WORD = 103
         const val REQUEST_STORAGE = 104
+        const val REQUEST_BLUETOOTH = 105
 
         val FILE_TOOLS = setOf("find_duplicates", "organize_files", "open_pdf")
         const val STORAGE_ROOT_PREFIX = "/storage/emulated/0/"

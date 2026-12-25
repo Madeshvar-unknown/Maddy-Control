@@ -16,14 +16,14 @@ pub const ALLOWED_TOOLS: &[&str] = &[
     "organize_files",
     "open_pdf",
     "open_settings",
+    "set_wifi",
+    "set_bluetooth",
     "wake_maddy_chat",
 ];
 
 pub const ALLOWED_SETTINGS_SECTIONS: &[&str] = &[
     "developer",
     "usb_debugging",
-    "wifi",
-    "bluetooth",
     "display",
 ];
 
@@ -44,7 +44,8 @@ pub fn tool_schemas_json() -> &'static str {
     r#"[
   {
     "name": "open_app",
-    "description": "Open or launch an installed app on the phone by name.",
+    "description": "Open, go to, launch, start, switch to, or take the user to an installed app on the phone.",
+    "triggers": ["(?i)\\b(open|go to|launch|switch to|start|take me to)\\b(?!.*\\b(settings?|pdf|wi-?fi|bluetooth|bt)\\b)"],
     "parameters": {
       "type": "object",
       "properties": {
@@ -58,7 +59,7 @@ pub fn tool_schemas_json() -> &'static str {
   },
   {
     "name": "find_duplicates",
-    "description": "Find duplicate files inside a folder on the device.",
+    "description": "Find, check, or scan for duplicate files in a folder.",
     "parameters": {
       "type": "object",
       "properties": {
@@ -88,7 +89,7 @@ pub fn tool_schemas_json() -> &'static str {
   },
   {
     "name": "open_pdf",
-    "description": "Search for and open a PDF document matching a query.",
+    "description": "Find, bring me, search for, or open a PDF document by name.",
     "parameters": {
       "type": "object",
       "properties": {
@@ -102,13 +103,13 @@ pub fn tool_schemas_json() -> &'static str {
   },
   {
     "name": "open_settings",
-    "description": "Open a specific Android system settings screen.",
+    "description": "Open a specific Android system settings screen (Developer options, USB debugging, or Display).",
     "parameters": {
       "type": "object",
       "properties": {
         "section": {
           "type": "string",
-          "enum": ["developer", "usb_debugging", "wifi", "bluetooth", "display"],
+          "enum": ["developer", "usb_debugging", "display"],
           "description": "Settings section to open."
         },
         "action": {
@@ -119,6 +120,36 @@ pub fn tool_schemas_json() -> &'static str {
         }
       },
       "required": ["section"]
+    }
+  },
+  {
+    "name": "set_wifi",
+    "description": "Turn Wi-Fi on or off, enable or disable wireless internet.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "type": "string",
+          "enum": ["on", "off"],
+          "description": "Desired Wi-Fi state."
+        }
+      },
+      "required": ["state"]
+    }
+  },
+  {
+    "name": "set_bluetooth",
+    "description": "Turn Bluetooth on or off, enable or disable Bluetooth.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "type": "string",
+          "enum": ["on", "off"],
+          "description": "Desired Bluetooth state."
+        }
+      },
+      "required": ["state"]
     }
   },
   {
@@ -282,18 +313,36 @@ fn normalize_tool_call(raw: &Value) -> Option<ToolCall> {
                 if missing_action {
                     map.insert("action".to_string(), Value::String("open".to_string()));
                 }
-                if let Some(section) = map.get("section").and_then(Value::as_str) {
-                    let normalized = section
-                        .trim()
-                        .to_lowercase()
-                        .replace('-', "_")
-                        .replace(' ', "_");
-                    if normalized == "wi_fi" {
-                        map.insert("section".to_string(), Value::String("wifi".to_string()));
-                    } else if ALLOWED_SETTINGS_SECTIONS.contains(&normalized.as_str()) {
-                        map.insert("section".to_string(), Value::String(normalized));
-                    }
+                let section = map
+                    .get("section")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_lowercase().replace(['-', ' '], "_"))
+                    .unwrap_or_default();
+                let normalized = match section.as_str() {
+                    "developer_options" => "developer",
+                    "usb" | "adb" => "usb_debugging",
+                    "screen" => "display",
+                    other => other,
+                };
+                // Wi-Fi/Bluetooth moved to dedicated set_wifi/set_bluetooth tools; reject
+                // unknown or removed sections instead of dispatching them here.
+                if !ALLOWED_SETTINGS_SECTIONS.contains(&normalized) {
+                    return None;
                 }
+                map.insert("section".to_string(), Value::String(normalized.to_string()));
+            }
+            "set_wifi" | "set_bluetooth" => {
+                let raw_state = map
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_lowercase())
+                    .unwrap_or_default();
+                let normalized = match raw_state.as_str() {
+                    "" | "on" | "enable" | "enabled" | "true" | "1" => "on",
+                    "off" | "disable" | "disabled" | "false" | "0" => "off",
+                    _ => return None,
+                };
+                map.insert("state".to_string(), Value::String(normalized.to_string()));
             }
             _ => {}
         }
@@ -681,7 +730,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_schema_declares_all_six_tools_and_constraints() {
+    fn tool_schema_declares_all_eight_tools_and_constraints() {
         let parsed: Value = serde_json::from_str(tool_schemas_json()).expect("valid tool JSON");
         let tools = parsed.as_array().expect("tool list");
         let names: Vec<&str> = tools
@@ -689,6 +738,22 @@ mod tests {
             .filter_map(|t| t.get("name").and_then(Value::as_str))
             .collect();
         assert_eq!(names, ALLOWED_TOOLS);
+        assert_eq!(names.len(), 8);
+
+        let open_app = tools
+            .iter()
+            .find(|t| t["name"] == "open_app")
+            .expect("open_app schema");
+        let triggers: Vec<&str> = open_app["triggers"]
+            .as_array()
+            .expect("open_app triggers")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(
+            triggers,
+            vec![r"(?i)\b(open|go to|launch|switch to|start|take me to)\b(?!.*\b(settings?|pdf|wi-?fi|bluetooth|bt)\b)"]
+        );
 
         let settings = tools
             .iter()
@@ -701,7 +766,21 @@ mod tests {
             .filter_map(Value::as_str)
             .collect();
         assert_eq!(sections, ALLOWED_SETTINGS_SECTIONS);
+        assert!(!sections.contains(&"wifi"));
+        assert!(!sections.contains(&"bluetooth"));
         assert_eq!(settings["parameters"]["properties"]["action"]["default"], "open");
+
+        for tool_name in ["set_wifi", "set_bluetooth"] {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == tool_name)
+                .unwrap_or_else(|| panic!("{tool_name} schema"));
+            assert_eq!(tool["parameters"]["required"], json!(["state"]));
+            assert_eq!(
+                tool["parameters"]["properties"]["state"]["enum"],
+                json!(["on", "off"])
+            );
+        }
 
         let find_dup = tools
             .iter()
@@ -777,14 +856,47 @@ mod tests {
         let settings = parse_completion_envelope(
             r#"{"type":"call","success":true,"function_calls":[{"name":"open_settings","arguments":{"section":"Wi-Fi"}}],"confidence":0.9}"#,
         );
-        assert_eq!(settings.tool_calls[0].arguments["section"], "wifi");
-        assert_eq!(settings.tool_calls[0].arguments["action"], "open");
+        assert!(settings.tool_calls.is_empty());
+        assert_eq!(settings.decision, GateDecision::NoMatch);
+
+        let bluetooth = parse_completion_envelope(
+            r#"{"type":"call","success":true,"function_calls":[{"name":"open_settings","arguments":{"section":"bluetooth"}}],"confidence":0.9}"#,
+        );
+        assert!(bluetooth.tool_calls.is_empty());
+
+        let developer = parse_completion_envelope(
+            r#"{"type":"call","success":true,"function_calls":[{"name":"open_settings","arguments":{"section":"developer_options"}}],"confidence":0.9}"#,
+        );
+        assert_eq!(developer.tool_calls[0].arguments["section"], "developer");
+        assert_eq!(developer.tool_calls[0].arguments["action"], "open");
 
         let usb = parse_completion_envelope(
             r#"{"type":"call","success":true,"function_calls":[{"name":"open_settings","arguments":{"section":"USB Debugging","action":"enable"}}],"confidence":0.9}"#,
         );
         assert_eq!(usb.tool_calls[0].arguments["section"], "usb_debugging");
         assert_eq!(usb.tool_calls[0].arguments["action"], "enable");
+
+        let wifi_on = parse_completion_envelope(
+            r#"{"type":"call","success":true,"function_calls":[{"name":"set_wifi","arguments":{"state":"enable"}}],"confidence":0.9}"#,
+        );
+        assert_eq!(wifi_on.tool_calls[0].name, "set_wifi");
+        assert_eq!(wifi_on.tool_calls[0].arguments["state"], "on");
+
+        let bt_off = parse_completion_envelope(
+            r#"{"type":"call","success":true,"function_calls":[{"name":"set_bluetooth","arguments":{"state":"OFF"}}],"confidence":0.9}"#,
+        );
+        assert_eq!(bt_off.tool_calls[0].name, "set_bluetooth");
+        assert_eq!(bt_off.tool_calls[0].arguments["state"], "off");
+
+        let bt_default = parse_completion_envelope(
+            r#"{"type":"call","success":true,"function_calls":[{"name":"set_bluetooth","arguments":{}}],"confidence":0.9}"#,
+        );
+        assert_eq!(bt_default.tool_calls[0].arguments["state"], "on");
+
+        let invalid_state = parse_completion_envelope(
+            r#"{"type":"call","success":true,"function_calls":[{"name":"set_wifi","arguments":{"state":"maybe"}}],"confidence":0.9}"#,
+        );
+        assert!(invalid_state.tool_calls.is_empty());
     }
 
     #[test]
