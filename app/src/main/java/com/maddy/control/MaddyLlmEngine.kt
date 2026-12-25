@@ -16,7 +16,17 @@ object MaddyLlmEngine {
     private const val TAG = "MaddyLlm"
     const val DEFAULT_CONTEXT_SIZE = 2048
     const val DEFAULT_THREADS = 4
-    const val DEFAULT_MAX_TOKENS = 512
+    const val DEFAULT_MAX_TOKENS = 192
+    const val PDF_SUMMARY_MAX_TOKENS = 450
+
+    /** Telemetry snapshot for the most recent generation. */
+    data class Metrics(
+        val ttftMs: Double,
+        val tokPerSec: Double,
+        val tokens: Int,
+        val prefixReused: Int,
+        val promptEval: Int,
+    )
 
     /** Invoked from native C++ code for each complete UTF-8/UTF-16 token piece. */
     fun interface TokenCallback {
@@ -50,6 +60,7 @@ object MaddyLlmEngine {
     )
     private external fun nativeStop()
     private external fun nativeUnload()
+    private external fun nativeGetLastMetrics(): String
 
     fun isNativeAvailable(): Boolean = nativeLoaded
 
@@ -131,6 +142,20 @@ object MaddyLlmEngine {
         if (!nativeLoaded) return
         runCatching { nativeStop() }
             .onFailure { Log.w(TAG, "nativeStop failed: ${it.message}") }
+    }
+
+    /** Returns the latest TTFT (ms) and tok/s telemetry recorded by native inference. */
+    fun getLastMetrics(): Metrics? {
+        if (!nativeLoaded) return null
+        val raw = runCatching { nativeGetLastMetrics() }.getOrNull() ?: return null
+        val json = runCatching { org.json.JSONObject(raw) }.getOrNull() ?: return null
+        return Metrics(
+            ttftMs = json.optDouble("ttft_ms", 0.0),
+            tokPerSec = json.optDouble("tok_per_s", 0.0),
+            tokens = json.optInt("tokens", 0),
+            prefixReused = json.optInt("prefix_reused", 0),
+            promptEval = json.optInt("prompt_eval", 0),
+        )
     }
 
     /** Cancels generation and frees the native model and context memory immediately. */

@@ -1,14 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="background">#FF101114</color>
-    <color name="surface">#FF1B1D22</color>
-    <color name="text_primary">#FFE8EAED</color>
-    <color name="text_secondary">#FF9AA0A6</color>
-    <color name="accent">#FF4CD964</color>
-    <color name="danger">#FFFF6B6B</color>
+    <color name="background">#FF0E1115</color>
+    <color name="surface">#FF171C22</color>
+    <color name="text_primary">#FFF1F5F9</color>
+    <color name="text_secondary">#FF94A3B8</color>
+    <color name="accent">#FF22D3EE</color>
+    <color name="accent_soft">#3322D3EE</color>
+    <color name="danger">#FFFF6B81</color>
 
-    <!-- Phase 3 chat bubbles. -->
-    <color name="bubble_you">#FF24352A</color>
-    <color name="bubble_maddy">#FF1E2126</color>
-    <color name="divider">#FF2A2E35</color>
+    <!-- Phase 3 glass chat surfaces. -->
+    <color name="glass_card">#CC171D24</color>
+    <color name="glass_card_bright">#E6202831</color>
+    <color name="glass_border">#33FFFFFF</color>
+    <color name="bubble_you">#CC0F3B46</color>
+    <color name="bubble_maddy">#CC1A2028</color>
+    <color name="divider">#FF2A313B</color>
 </resources>

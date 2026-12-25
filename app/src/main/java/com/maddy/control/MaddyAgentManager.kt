@@ -29,8 +29,8 @@ class MaddyAgentManager(
 ) {
 
     enum class AgentState(val badge: String) {
-        IDLE("IDLE ~50MB"),
-        LOADING("2B LOADING…"),
+        IDLE("IDLE (~50MB)"),
+        LOADING("LOADING 2B..."),
         LOADED("2B LOADED"),
         NO_MODEL("2B NO GGUF"),
     }
@@ -42,9 +42,13 @@ class MaddyAgentManager(
         fun onStreamComplete(finalText: String)
         fun onStatusMessage(message: String)
         fun onDuplicatesFound(scan: NeedleRouter.DuplicateScan)
+        fun onPdfMatchesFound(query: String, matches: List<NeedleRouter.PdfMatch>)
+        fun onToolActivity(label: String?)
+        fun onMetricsUpdated(metrics: MaddyLlmEngine.Metrics)
     }
 
     private data class ParsedToolCall(val name: String, val args: JSONObject)
+    private data class HistoryTurn(val user: String, val assistant: String)
 
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor { runnable ->
@@ -52,6 +56,7 @@ class MaddyAgentManager(
     }
     private val busy = AtomicBoolean(false)
     private val destroyed = AtomicBoolean(false)
+    private val history = ArrayDeque<HistoryTurn>()
 
     @Volatile private var state: AgentState = AgentState.IDLE
     @Volatile private var backgrounded = false
@@ -101,6 +106,8 @@ class MaddyAgentManager(
         }
     }
 
+    fun isGenerating(): Boolean = busy.get()
+
     /** Handles a user message or `wake_maddy_agent(prompt)` call. */
     fun submitPrompt(rawPrompt: String) {
         val userPrompt = rawPrompt.trim()
@@ -116,7 +123,7 @@ class MaddyAgentManager(
         worker.execute {
             try {
                 runTurn(userPrompt)
-            } catch (error: Exception) {
+            } catch (error: Throwable) {
                 Log.e(TAG, "Agent turn failed: ${error.message}", error)
                 main.post {
                     listener.onStreamComplete("Agent error: ${error.message ?: error}")
@@ -137,7 +144,8 @@ class MaddyAgentManager(
         }
     }
 
-    fun unloadNow() {
+    /** Immediately stops generation and frees the 2B model memory. */
+    fun unload() {
         cancelIdleUnload()
         MaddyLlmEngine.stop()
         worker.execute { unloadInternal("2B model unloaded.") }
@@ -157,59 +165,106 @@ class MaddyAgentManager(
         main.post { listener.onStreamStart() }
 
         val firstPrompt = buildChatPrompt(
-            systemPrompt = SYSTEM_PROMPT,
             userPrompt = userPrompt,
             toolResult = null,
         )
+        val firstMaxTokens = if (looksLikePdfSummary(userPrompt)) {
+            PDF_SUMMARY_MAX_TOKENS
+        } else {
+            CHAT_MAX_TOKENS
+        }
 
         val firstStream = StringBuilder()
         val firstOutput = MaddyLlmEngine.generateStreamBlocking(
             prompt = firstPrompt,
-            maxTokens = MAX_RESPONSE_TOKENS,
+            maxTokens = firstMaxTokens,
         ) { token ->
             firstStream.append(token)
-            val snapshot = firstStream.toString()
-            // Hide raw <tool_call> XML tags from the live bubble while streaming.
-            val visible = stripToolCallBlocks(snapshot)
+            val visible = sanitizeOutput(firstStream.toString())
             if (visible.isNotEmpty()) {
                 main.post { listener.onStreamToken(token, visible) }
             }
         }
+        publishMetrics()
 
         val toolCall = parseToolCall(firstOutput)
         if (toolCall == null) {
-            val reply = stripToolCallBlocks(firstOutput).ifBlank { "Done." }
+            val reply = sanitizeOutput(firstOutput).ifBlank { "Stopped." }
+            recordHistory(userPrompt, reply)
             main.post { listener.onStreamComplete(reply) }
             return
         }
 
-        val toolName = toolCall.name
-        main.post { listener.onStatusMessage("Running $toolName…") }
-        val toolResultJson = executeTool(toolCall)
+        main.post { listener.onToolActivity(toolActivityLabel(toolCall)) }
+        val toolResultJson = try {
+            executeTool(toolCall)
+        } finally {
+            main.post { listener.onToolActivity(null) }
+        }
 
-        // Feed compact tool result back into the 2B model so it explains it in plain English.
+        // Reuse the same system prompt so KV cache keeps the prefix warm.
         val followUpPrompt = buildChatPrompt(
-            systemPrompt = FOLLOW_UP_SYSTEM_PROMPT,
             userPrompt = userPrompt,
             toolResult = toolResultJson,
         )
+        val followUpMaxTokens = if (toolCall.name == "read_pdf_text") {
+            PDF_SUMMARY_MAX_TOKENS
+        } else {
+            CHAT_MAX_TOKENS
+        }
 
         val secondStream = StringBuilder()
         val secondOutput = MaddyLlmEngine.generateStreamBlocking(
             prompt = followUpPrompt,
-            maxTokens = MAX_RESPONSE_TOKENS,
+            maxTokens = followUpMaxTokens,
         ) { token ->
             secondStream.append(token)
-            val visible = stripToolCallBlocks(secondStream.toString())
+            val visible = sanitizeOutput(secondStream.toString())
             if (visible.isNotEmpty()) {
                 main.post { listener.onStreamToken(token, visible) }
             }
         }
+        publishMetrics()
 
-        val finalReply = stripToolCallBlocks(secondOutput).ifBlank {
+        val finalReply = sanitizeOutput(secondOutput).ifBlank {
             fallbackSummary(toolCall.name, toolResultJson)
         }
+        recordHistory(userPrompt, finalReply)
         main.post { listener.onStreamComplete(finalReply) }
+    }
+
+    private fun publishMetrics() {
+        val metrics = MaddyLlmEngine.getLastMetrics() ?: return
+        Log.i(
+            TAG,
+            String.format(
+                Locale.US,
+                "Speed: TTFT %.0f ms · %.1f tok/s (%d tok, kv_reused=%d, eval=%d)",
+                metrics.ttftMs,
+                metrics.tokPerSec,
+                metrics.tokens,
+                metrics.prefixReused,
+                metrics.promptEval,
+            ),
+        )
+        main.post { listener.onMetricsUpdated(metrics) }
+    }
+
+    private fun looksLikePdfSummary(prompt: String): Boolean {
+        val lower = prompt.lowercase(Locale.US)
+        return lower.contains("summarize") && lower.contains("pdf")
+    }
+
+    private fun recordHistory(user: String, assistant: String) {
+        val cleanUser = user.trim()
+        val cleanAssistant = assistant.trim()
+        if (cleanUser.isEmpty() || cleanAssistant.isEmpty() || cleanAssistant == "Stopped.") return
+        synchronized(history) {
+            history.addLast(HistoryTurn(cleanUser, cleanAssistant))
+            while (history.size > MAX_HISTORY_TURNS) {
+                history.removeFirst()
+            }
+        }
     }
 
     private fun ensureModelLoaded(): Boolean {
@@ -258,6 +313,24 @@ class MaddyAgentManager(
         return true
     }
 
+    private fun toolActivityLabel(call: ParsedToolCall): String = when (call.name) {
+        "find_duplicates" -> {
+            val folder = call.args.optString("folder", "Downloads").ifBlank { "Downloads" }
+            "Scanning $folder with blake3…"
+        }
+        "organize_files" -> {
+            val folder = call.args.optString("folder", "Downloads").ifBlank { "Downloads" }
+            "Organizing $folder…"
+        }
+        "search_pdfs" -> {
+            val query = call.args.optString("query").trim()
+            if (query.isEmpty()) "Searching PDFs…" else "Searching PDFs for \"$query\"…"
+        }
+        "read_pdf_text" -> "Reading PDF…"
+        "open_pdf" -> "Opening PDF…"
+        else -> "Running ${call.name}…"
+    }
+
     private fun executeTool(call: ParsedToolCall): String = when (call.name) {
         "find_duplicates" -> {
             val folder = call.args.optString("folder", "Downloads").ifBlank { "Downloads" }
@@ -281,6 +354,9 @@ class MaddyAgentManager(
         "search_pdfs" -> {
             val query = call.args.optString("query").trim()
             val result = actions.searchPdfs(query)
+            if (result.matches.isNotEmpty()) {
+                main.post { listener.onPdfMatchesFound(query, result.matches) }
+            }
             val paths = JSONArray()
             result.matches.take(8).forEach { match ->
                 paths.put(
@@ -297,6 +373,23 @@ class MaddyAgentManager(
                 .put("matches", paths)
                 .put("summary", result.report.message)
                 .toString()
+        }
+        "read_pdf_text" -> {
+            val path = call.args.optString("path").trim()
+            val result = actions.readPdfText(path)
+            val obj = JSONObject()
+                .put("tool", "read_pdf_text")
+                .put("path", path)
+                .put("ok", result.report.ok)
+                .put("summary", result.report.message)
+            if (result.scannedOrEmpty) {
+                obj.put("scanned_or_empty", true)
+                obj.put("text", NeedleRouter.SCANNED_OR_EMPTY_PDF)
+            } else if (result.text != null) {
+                obj.put("characters", result.text.length)
+                obj.put("text", result.text)
+            }
+            obj.toString()
         }
         "open_pdf" -> {
             val path = call.args.optString("path").trim()
@@ -361,31 +454,32 @@ class MaddyAgentManager(
         return ParsedToolCall(name, args)
     }
 
-    private fun stripToolCallBlocks(text: String): String {
-        val withoutClosed = TOOL_CALL_REGEX.replace(text, "")
-        // Also hide an unclosed trailing <tool_call>... while streaming.
-        val openIndex = withoutClosed.indexOf("<tool_call>")
-        val clean = if (openIndex >= 0) withoutClosed.substring(0, openIndex) else withoutClosed
-        return clean.trim()
-    }
-
     private fun buildChatPrompt(
-        systemPrompt: String,
         userPrompt: String,
         toolResult: String?,
     ): String = buildString {
         append("<|im_start|>system\n")
-        append(systemPrompt)
-        append("\n<|im_end|>\n")
+        append(SYSTEM_PROMPT)
+        append("<|im_end|>\n")
+        val snapshot = synchronized(history) { history.toList() }
+        for (turn in snapshot) {
+            append("<|im_start|>user\n")
+            append(turn.user)
+            append("<|im_end|>\n")
+            append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+            append(turn.assistant)
+            append("<|im_end|>\n")
+        }
         append("<|im_start|>user\n")
         append(userPrompt)
-        append("\n<|im_end|>\n")
+        append("<|im_end|>\n")
         if (toolResult != null) {
             append("<|im_start|>tool\n")
             append(toolResult)
-            append("\n<|im_end|>\n")
+            append("<|im_end|>\n")
         }
-        append("<|im_start|>assistant\n")
+        // Empty <think> prefill skips Qwen3 reasoning tokens so replies start immediately.
+        append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
     }
 
     private fun scheduleIdleUnload() {
@@ -398,6 +492,7 @@ class MaddyAgentManager(
     }
 
     private fun unloadInternal(detail: String) {
+        synchronized(history) { history.clear() }
         if (MaddyLlmEngine.isLoaded()) {
             MaddyLlmEngine.unload()
         }
@@ -425,12 +520,15 @@ class MaddyAgentManager(
         private const val TAG = "MaddyAgent"
         const val MODELS_DIR = "/storage/emulated/0/MaddyControl/models"
         const val IDLE_UNLOAD_MS = 3L * 60L * 1000L
-        private const val MAX_RESPONSE_TOKENS = 512
+        private const val CHAT_MAX_TOKENS = 192
+        private const val PDF_SUMMARY_MAX_TOKENS = 450
+        private const val MAX_HISTORY_TURNS = 4
 
         private val ALLOWED_TOOLS = setOf(
             "find_duplicates",
             "organize_files",
             "search_pdfs",
+            "read_pdf_text",
             "open_pdf",
         )
 
@@ -439,18 +537,31 @@ class MaddyAgentManager(
             setOf(RegexOption.IGNORE_CASE),
         )
 
-        private const val SYSTEM_PROMPT =
-            "You are Maddy, an offline Android assistant. Keep replies concise and helpful. " +
-                "To use a tool, emit ONLY one block: <tool_call>{\"name\":\"...\",\"args\":{...}}</tool_call>\n" +
-                "Tools:\n" +
-                "- find_duplicates(folder=\"Downloads\"): scan for duplicate files (never auto-deletes).\n" +
-                "- organize_files(folder=\"Downloads\"): sort loose files into type subfolders.\n" +
-                "- search_pdfs(query): search indexed PDFs and return matching file paths.\n" +
-                "- open_pdf(path): open a specific PDF path.\n" +
-                "If no tool is needed, reply directly in plain English."
+        private val THINK_BLOCK_REGEX = Regex(
+            "<think>[\\s\\S]*?</think>",
+            setOf(RegexOption.IGNORE_CASE),
+        )
 
-        private const val FOLLOW_UP_SYSTEM_PROMPT =
-            "You are Maddy, an offline Android assistant. Explain the tool result concisely in plain English. " +
-                "If duplicates were found, include the count and total size and tell the user they can tap to review."
+        private val STOP_TOKEN_REGEX = Regex("<\\|(?:im_end|endoftext)\\|>|</s>")
+
+        /** Strips `<think>...</think>`, `<tool_call>...</tool_call>`, and stop markers. */
+        fun sanitizeOutput(text: String): String {
+            var clean = THINK_BLOCK_REGEX.replace(text, "")
+            val openThink = clean.indexOf("<think>", ignoreCase = true)
+            if (openThink >= 0) clean = clean.substring(0, openThink)
+            clean = TOOL_CALL_REGEX.replace(clean, "")
+            val openTool = clean.indexOf("<tool_call>", ignoreCase = true)
+            if (openTool >= 0) clean = clean.substring(0, openTool)
+            clean = STOP_TOKEN_REGEX.replace(clean, "")
+            return clean.trim()
+        }
+
+        // Ultra-short (~95 tokens) so initial prompt eval finishes under 1 s on Cortex-A720.
+        private const val SYSTEM_PROMPT =
+            "You are Maddy, a fast offline Android assistant. Reply concisely. " +
+                "To run a tool, emit ONLY: <tool_call>{\"name\":\"...\",\"args\":{...}}</tool_call>\n" +
+                "Tools: find_duplicates(folder=\"Downloads\"), organize_files(folder=\"Downloads\"), " +
+                "search_pdfs(query), read_pdf_text(path), open_pdf(path).\n" +
+                "When given tool JSON, summarize it clearly; for SCANNED_OR_EMPTY_PDF say it has no extractable text."
     }
 }

@@ -116,6 +116,17 @@ pub extern "system" fn Java_com_maddy_control_NeedleRouter_nativeOpenPdf(
     to_jstring(&env, &pdf::open_pdf_json(&db_path, &query))
 }
 
+/// `NeedleRouter.nativeReadPdfText(path: String): String`
+#[no_mangle]
+pub extern "system" fn Java_com_maddy_control_NeedleRouter_nativeReadPdfText(
+    mut env: JNIEnv<'_>,
+    _router: JObject<'_>,
+    path: JString<'_>,
+) -> jstring {
+    let path = read_jstring(&mut env, &path);
+    to_jstring(&env, &pdf::read_pdf_text_jni(&path))
+}
+
 /// `NeedleRouter.nativeSearchPdfs(dbPath: String, query: String): String`
 #[no_mangle]
 pub extern "system" fn Java_com_maddy_control_NeedleRouter_nativeSearchPdfs(

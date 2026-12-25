@@ -27,6 +27,9 @@ object NeedleRouter {
     const val AGENT_FALLBACK_THRESHOLD = 0.45
     const val AGENT_TOOL = "wake_maddy_agent"
 
+    const val SCANNED_OR_EMPTY_PDF = "SCANNED_OR_EMPTY_PDF"
+    const val PDF_READ_ERROR_PREFIX = "PDF_READ_ERROR:"
+
     enum class GateDecision {
         EXECUTE,
         CONFIRM,
@@ -145,6 +148,7 @@ object NeedleRouter {
     private external fun nativeIndexPdfs(dbPath: String): String
     private external fun nativeOpenPdf(dbPath: String, query: String): String
     private external fun nativeSearchPdfs(dbPath: String, query: String): String
+    private external fun nativeReadPdfText(path: String): String
 
     fun getModelFile(context: Context): File = File(context.applicationContext.filesDir, MODEL_ASSET)
 
@@ -267,6 +271,17 @@ object NeedleRouter {
                 )
             }
         return parsePdfSearchResult(raw, query)
+    }
+
+    /** Extracts cleaned plain text from [path] using the Rust `pdf-extract` core. */
+    fun readPdfText(path: String): String {
+        if (!nativeLoaded) {
+            return "$PDF_READ_ERROR_PREFIX ${nativeLoadError ?: "libmaddy_core.so is not loaded."}"
+        }
+        return runCatching { nativeReadPdfText(path) }
+            .getOrElse { error ->
+                "$PDF_READ_ERROR_PREFIX ${error.message ?: error}"
+            }
     }
 
     fun isReady(): Boolean =

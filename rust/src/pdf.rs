@@ -12,6 +12,16 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// Maximum characters returned by `read_pdf_text` so extracted text fits
+/// comfortably inside the 2B model's 2048-token context window.
+pub const DEFAULT_PDF_MAX_CHARS: usize = 6000;
+
+/// Marker returned for image-only / scanned PDFs with no extractable text.
+pub const SCANNED_OR_EMPTY_PDF: &str = "SCANNED_OR_EMPTY_PDF";
+
+/// Prefix for errors returned by `read_pdf_text`.
+pub const PDF_READ_ERROR_PREFIX: &str = "PDF_READ_ERROR:";
+
 #[derive(Debug, Serialize)]
 pub struct PdfIndexReport {
     pub ok: bool,
@@ -67,6 +77,77 @@ pub fn open_pdf_json(db_path: &str, query: &str) -> String {
 pub fn search_pdfs_json(db_path: &str, query: &str) -> String {
     let report = search_pdfs(db_path, query, 10);
     serialize_or_error(&report)
+}
+
+/// JNI bridge entrypoint: extracts clean plain text from a PDF path.
+pub fn read_pdf_text_jni(path: &str) -> String {
+    read_pdf_text(path, DEFAULT_PDF_MAX_CHARS)
+}
+
+/// Extracts plain text from a PDF, collapses excessive whitespace, and safely
+/// truncates to at most `max_chars` characters (never splitting a UTF-8 char).
+/// Returns `SCANNED_OR_EMPTY_PDF` when no text can be extracted.
+pub fn read_pdf_text(path: &str, max_chars: usize) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return format!("{PDF_READ_ERROR_PREFIX} empty PDF path");
+    }
+    let file = Path::new(trimmed);
+    if !file.is_file() {
+        return format!("{PDF_READ_ERROR_PREFIX} PDF not found: {trimmed}");
+    }
+    let raw = match std::panic::catch_unwind(|| pdf_extract::extract_text(file)) {
+        Ok(Ok(text)) => text,
+        Ok(Err(error)) => return format!("{PDF_READ_ERROR_PREFIX} {error}"),
+        Err(_) => return format!("{PDF_READ_ERROR_PREFIX} PDF parser panicked"),
+    };
+    let cleaned = clean_pdf_text(&raw);
+    if cleaned.is_empty() {
+        return SCANNED_OR_EMPTY_PDF.to_string();
+    }
+    truncate_chars(&cleaned, max_chars)
+}
+
+fn clean_pdf_text(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<String> = Vec::new();
+    for line in normalized.split('\n') {
+        let cleaned: String = line
+            .chars()
+            .filter(|c| *c == '\t' || !c.is_control())
+            .collect();
+        let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        let trimmed = collapsed.trim();
+        if trimmed.is_empty() {
+            if !lines.last().map(|l| l.is_empty()).unwrap_or(true) {
+                lines.push(String::new());
+            }
+        } else {
+            lines.push(trimmed.to_string());
+        }
+    }
+    while lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+        lines.pop();
+    }
+    lines.join("\n").trim().to_string()
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let suffix = "\n…[truncated]";
+    let suffix_len = suffix.chars().count();
+    if max_chars <= suffix_len {
+        return text.chars().take(max_chars).collect();
+    }
+    let keep = max_chars - suffix_len;
+    let mut out: String = text.chars().take(keep).collect();
+    out.push_str(suffix);
+    out
 }
 
 fn serialize_or_error<T: Serialize>(value: &T) -> String {
@@ -595,5 +676,60 @@ mod tests {
         assert!(!result.ok);
         assert!(!result.found);
         assert!(result.error.is_some());
+    }
+
+    fn build_pdf(content_stream: &str) -> Vec<u8> {
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_string(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{}\nendstream", content_stream.len(), content_stream),
+        ];
+        let mut pdf = String::from("%PDF-1.4\n");
+        let mut offsets = Vec::new();
+        for (index, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.push_str(&format!("{} 0 obj\n{}\nendobj\n", index + 1, body));
+        }
+        let xref_offset = pdf.len();
+        pdf.push_str(&format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1));
+        for offset in &offsets {
+            pdf.push_str(&format!("{:010} 00000 n \n", offset));
+        }
+        pdf.push_str(&format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+            objects.len() + 1,
+            xref_offset
+        ));
+        pdf.into_bytes()
+    }
+
+    #[test]
+    fn reads_pdf_text_cleans_whitespace_and_truncates() {
+        let temp = TempDir::new("read");
+        let path = temp.path().join("doc.pdf");
+        let stream = "BT /F1 12 Tf 72 720 Td (Hello   Maddy   PDF) Tj ET";
+        fs::write(&path, build_pdf(stream)).expect("write pdf");
+
+        let text = read_pdf_text(path.to_str().unwrap(), DEFAULT_PDF_MAX_CHARS);
+        assert!(text.contains("Hello Maddy PDF"), "got: {text:?}");
+        assert!(!text.contains("  "), "whitespace not cleaned: {text:?}");
+
+        let short = read_pdf_text(path.to_str().unwrap(), 8);
+        assert!(short.chars().count() <= 8);
+        assert_eq!(short, "Hello Ma");
+    }
+
+    #[test]
+    fn empty_pdf_returns_scanned_marker_and_missing_reports_error() {
+        let temp = TempDir::new("scanned");
+        let empty_path = temp.path().join("empty.pdf");
+        fs::write(&empty_path, build_pdf("")).expect("write empty pdf");
+        let marker = read_pdf_text(empty_path.to_str().unwrap(), DEFAULT_PDF_MAX_CHARS);
+        assert_eq!(marker, SCANNED_OR_EMPTY_PDF);
+
+        let missing = read_pdf_text(temp.path().join("nope.pdf").to_str().unwrap(), 100);
+        assert!(missing.starts_with(PDF_READ_ERROR_PREFIX), "got: {missing}");
     }
 }

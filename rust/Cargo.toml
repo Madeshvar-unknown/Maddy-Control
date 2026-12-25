@@ -18,6 +18,8 @@ serde_json = "1"
 blake3 = "1"
 # Local SQLite FTS5 index for "Bring Me This PDF".
 rusqlite = { version = "0.41", features = ["bundled"] }
+# Pure-Rust PDF text extraction for the 2B agent (no native binaries).
+pdf-extract = "0.12"
 
 [profile.release]
 lto = true

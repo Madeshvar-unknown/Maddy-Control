@@ -46,6 +46,13 @@ class DeviceActions(context: Context) {
         val matches: List<NeedleRouter.PdfMatch>,
     )
 
+    /** Result of `read_pdf_text(path)` from the Rust core. */
+    data class PdfText(
+        val report: ActionReport,
+        val text: String?,
+        val scannedOrEmpty: Boolean = false,
+    )
+
     /** Result of `open_settings(section, action)`. */
     data class SettingsReport(
         val ok: Boolean,
@@ -872,6 +879,89 @@ class DeviceActions(context: Context) {
                 message = "Found ${file.name}, but no PDF viewer could open it.",
             )
         }
+    }
+
+    /**
+     * Resolves [path] under shared storage (or via the PDF index when a name/query
+     * is supplied) and extracts cleaned plain text through the Rust core.
+     */
+    fun readPdfText(path: String): PdfText {
+        val wanted = path.trim().trim('"', '\'').trim()
+        if (wanted.isEmpty()) {
+            return PdfText(
+                ActionReport(
+                    ok = false,
+                    log = "read_pdf_text: empty path",
+                    message = "No PDF path was provided.",
+                ),
+                text = null,
+            )
+        }
+        if (!hasStorageAccess()) {
+            return PdfText(
+                ActionReport(
+                    ok = false,
+                    log = "read_pdf_text($wanted): MANAGE_EXTERNAL_STORAGE not granted",
+                    message = "All files access is needed to read PDFs.",
+                ),
+                text = null,
+            )
+        }
+        val root = runCatching { Environment.getExternalStorageDirectory().canonicalFile }.getOrNull()
+        var file = File(wanted).let { candidate ->
+            if (!candidate.isAbsolute) File(root, wanted) else candidate
+        }
+        if (root == null || !file.isFile) {
+            val resolved = searchPdfs(wanted)
+            val match = resolved.matches.firstOrNull()
+            if (match != null) file = File(match.path)
+        }
+        val canonical = runCatching { file.canonicalFile }.getOrNull()
+        if (root == null || canonical == null ||
+            !canonical.path.startsWith(root.path + File.separator) ||
+            !canonical.isFile
+        ) {
+            return PdfText(
+                ActionReport(
+                    ok = false,
+                    log = "read_pdf_text($wanted): invalid or missing path",
+                    message = "I couldn't find that PDF file.",
+                ),
+                text = null,
+            )
+        }
+
+        val extracted = NeedleRouter.readPdfText(canonical.absolutePath)
+        if (extracted == NeedleRouter.SCANNED_OR_EMPTY_PDF) {
+            return PdfText(
+                ActionReport(
+                    ok = false,
+                    log = "read_pdf_text(${canonical.absolutePath}): scanned or empty PDF",
+                    message = "This PDF appears to be a scanned image-only PDF or has no extractable text.",
+                ),
+                text = NeedleRouter.SCANNED_OR_EMPTY_PDF,
+                scannedOrEmpty = true,
+            )
+        }
+        if (extracted.startsWith(NeedleRouter.PDF_READ_ERROR_PREFIX)) {
+            val detail = extracted.removePrefix(NeedleRouter.PDF_READ_ERROR_PREFIX).trim()
+            return PdfText(
+                ActionReport(
+                    ok = false,
+                    log = "read_pdf_text(${canonical.absolutePath}): $detail",
+                    message = "Couldn't read ${canonical.name}: $detail",
+                ),
+                text = null,
+            )
+        }
+        return PdfText(
+            ActionReport(
+                ok = true,
+                log = "read_pdf_text(${canonical.absolutePath}): ${extracted.length} chars",
+                message = "Read ${extracted.length} characters from ${canonical.name}.",
+            ),
+            text = extracted,
+        )
     }
 
     private fun openPdfWithFileProvider(path: String): Boolean {

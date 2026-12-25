@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -29,6 +30,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -58,22 +60,26 @@ class MainActivity : Activity() {
     private lateinit var agentText: TextView
     private lateinit var tabReflex: TextView
     private lateinit var tabChat: TextView
-    private lateinit var stopAgentButton: TextView
     private lateinit var unloadAgentButton: TextView
     private lateinit var wakeStatusText: TextView
     private lateinit var wakeDebugText: TextView
     private lateinit var inputView: EditText
-    private lateinit var micButton: Button
+    private lateinit var micButton: TextView
+    private lateinit var sendStopButton: TextView
     private lateinit var chatScroll: ScrollView
     private lateinit var chatContainer: LinearLayout
     private lateinit var logView: TextView
+    private lateinit var speedTelemetryText: TextView
     private lateinit var debugPanel: LinearLayout
     private lateinit var debugHeader: TextView
     private lateinit var voiceChip: TextView
     private lateinit var wakeChip: TextView
 
     private var onChatTab = false
+    private var generating = false
     private var streamingBubbleText: TextView? = null
+    private var toolBadgeRow: LinearLayout? = null
+    private var lastUserBubbleText: String? = null
 
     private lateinit var prefs: SharedPreferences
     private var voiceReplyOn = true
@@ -237,24 +243,15 @@ class MainActivity : Activity() {
     private fun buildDashboard(): View {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(28), dp(20), dp(12))
-            setBackgroundColor(getColor(R.color.background))
+            setPadding(dp(16), dp(22), dp(16), dp(10))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.parseColor("#FF10161C"), getColor(R.color.background)),
+            )
         }
 
         root.addView(buildHeader())
-
-        val model = statusRow()
-        modelDot = model.dot
-        modelText = model.label
-        showModelStatus(ready = false, label = "Needle 3 · Loading…")
-        root.addView(model.view)
-
-        val agent = statusRow()
-        agentDot = agent.dot
-        agentText = agent.label
-        showAgentStatus(MaddyAgentManager.AgentState.IDLE, detail = null)
-        root.addView(agent.view)
-
+        root.addView(buildStatusBar())
         root.addView(buildTabBar())
 
         wakeStatusText = TextView(this).apply {
@@ -300,6 +297,79 @@ class MainActivity : Activity() {
         return root
     }
 
+    /** Translucent glass status bar: Needle pill, 2B engine pill, Unload 2B, TTS toggle. */
+    private fun buildStatusBar(): View {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            background = glassBackground(20, getColor(R.color.glass_card_bright), getColor(R.color.glass_card), getColor(R.color.glass_border))
+            elevation = dp(2).toFloat()
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(10) }
+        }
+        val model = statusRow()
+        modelDot = model.dot
+        modelText = model.label
+        showModelStatus(ready = false, label = "Needle 3 · Loading…")
+        bar.addView(model.view)
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(2), 0, 0)
+        }
+        val engine = statusRow()
+        agentDot = engine.dot
+        agentText = engine.label
+        showAgentStatus(MaddyAgentManager.AgentState.IDLE, detail = null)
+        engine.view.background = glassBackground(20, getColor(R.color.accent_soft), getColor(R.color.glass_card), getColor(R.color.accent))
+        engine.view.setPadding(dp(10), dp(6), dp(10), dp(6))
+        row.addView(engine.view, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+
+        unloadAgentButton = pillButton("Unload 2B", getColor(R.color.text_secondary)).apply {
+            visibility = View.GONE
+            setOnClickListener { agentManager.unload() }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { marginEnd = dp(6) }
+        }
+        row.addView(unloadAgentButton)
+
+        voiceChip = pillButton("TTS: ${if (voiceReplyOn) "ON" else "OFF"}", getColor(R.color.text_secondary)).apply {
+            setOnClickListener { toggleVoiceReply() }
+        }
+        styleVoiceChip()
+        row.addView(voiceChip)
+        bar.addView(row)
+        return bar
+    }
+
+    private fun glassBackground(
+        radiusDp: Int,
+        topColor: Int,
+        bottomColor: Int,
+        strokeColor: Int,
+    ): GradientDrawable = GradientDrawable(
+        GradientDrawable.Orientation.TOP_BOTTOM,
+        intArrayOf(topColor, bottomColor),
+    ).apply {
+        cornerRadius = dp(radiusDp).toFloat()
+        setStroke(dp(1), strokeColor)
+    }
+
+    private fun pillButton(label: String, color: Int): TextView = TextView(this).apply {
+        text = label
+        textSize = 10.5f
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        setTextColor(color)
+        setPadding(dp(10), dp(6), dp(10), dp(6))
+        background = glassBackground(18, getColor(R.color.glass_card_bright), getColor(R.color.glass_card), color)
+        isClickable = true
+    }
+
     private fun buildHeader(): View {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -321,14 +391,6 @@ class MainActivity : Activity() {
         })
         row.addView(titles, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
-        voiceChip = TextView(this).apply {
-            textSize = 11f
-            setTypeface(typeface, Typeface.BOLD)
-            setPadding(dp(10), dp(7), dp(10), dp(7))
-            setOnClickListener { toggleVoiceReply() }
-        }
-        styleVoiceChip()
-
         wakeChip = TextView(this).apply {
             textSize = 11f
             setTypeface(typeface, Typeface.BOLD)
@@ -336,20 +398,7 @@ class MainActivity : Activity() {
             setOnClickListener { toggleWakeWord() }
         }
         styleWakeChip()
-
-        // The two toggle chips stack at the header's right edge so the title
-        // keeps its full width on a narrow phone.
-        val chips = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.END
-        }
-        val chipParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { bottomMargin = dp(4) }
-        chips.addView(wakeChip, chipParams)
-        chips.addView(voiceChip)
-        row.addView(chips)
+        row.addView(wakeChip)
         return row
     }
 
@@ -377,11 +426,17 @@ class MainActivity : Activity() {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(6), 0, dp(6))
+            setPadding(dp(10), dp(6), dp(8), dp(6))
+            background = glassBackground(22, getColor(R.color.glass_card_bright), getColor(R.color.glass_card), getColor(R.color.glass_border))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(4) }
         }
         inputView = EditText(this).apply {
-            hint = "Tell Maddy what to do…"
+            hint = if (onChatTab) "Ask Maddy or research a PDF…" else "Tell Maddy what to do…"
             setSingleLine()
+            background = null
             setTextColor(getColor(R.color.text_primary))
             setHintTextColor(getColor(R.color.text_secondary))
             imeOptions = EditorInfo.IME_ACTION_SEND
@@ -396,21 +451,44 @@ class MainActivity : Activity() {
         }
         row.addView(inputView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
-        micButton = Button(this).apply {
-            text = MIC_IDLE
-            isAllCaps = false
-            textSize = 13f
+        micButton = pillButton(MIC_IDLE, getColor(R.color.text_primary)).apply {
+            textSize = 11.5f
             setOnClickListener { onMicTapped() }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { marginEnd = dp(5) }
         }
         row.addView(micButton)
 
-        row.addView(Button(this).apply {
-            text = "Send"
-            isAllCaps = false
-            textSize = 13f
-            setOnClickListener { sendInput() }
-        })
+        sendStopButton = pillButton("Send", getColor(R.color.accent)).apply {
+            textSize = 11.5f
+            setPadding(dp(13), dp(7), dp(13), dp(7))
+            setOnClickListener {
+                if (generating) {
+                    agentManager.stopGeneration()
+                    MaddyLlmEngine.stop()
+                } else {
+                    sendInput()
+                }
+            }
+        }
+        row.addView(sendStopButton)
         return row
+    }
+
+    private fun updateGenerating(active: Boolean) {
+        generating = active
+        if (!::sendStopButton.isInitialized) return
+        val color = getColor(if (active) R.color.danger else R.color.accent)
+        sendStopButton.text = if (active) "Stop" else "Send"
+        sendStopButton.setTextColor(color)
+        sendStopButton.background = glassBackground(
+            18,
+            getColor(R.color.glass_card_bright),
+            getColor(R.color.glass_card),
+            color,
+        )
     }
 
     /** Collapsed by default so the chat stays the focus of the screen. */
@@ -449,6 +527,15 @@ class MainActivity : Activity() {
             }
         })
         content.addView(actionButton("Needle 3 Model Status") { reportModelStatus() })
+
+        speedTelemetryText = TextView(this).apply {
+            text = "2B Speed · TTFT: — ms · — tok/s"
+            setTextColor(getColor(R.color.text_secondary))
+            typeface = Typeface.MONOSPACE
+            textSize = 11f
+            setPadding(dp(4), dp(6), dp(4), dp(4))
+        }
+        content.addView(speedTelemetryText)
 
         debugPanel.addView(
             ScrollView(this).apply { addView(content) },
@@ -490,29 +577,11 @@ class MainActivity : Activity() {
             setOnClickListener { selectTab(chat = false) }
         }
         tabChat = TextView(this).apply {
-            text = "Maddy Chat"
+            text = "Wake Maddy"
             textSize = 12f
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setPadding(dp(14), dp(6), dp(14), dp(6))
             setOnClickListener { selectTab(chat = true) }
-        }
-        stopAgentButton = TextView(this).apply {
-            text = "Stop"
-            textSize = 11f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(getColor(R.color.danger))
-            setPadding(dp(10), dp(5), dp(10), dp(5))
-            visibility = View.GONE
-            setOnClickListener { agentManager.stopGeneration() }
-        }
-        unloadAgentButton = TextView(this).apply {
-            text = "Unload"
-            textSize = 11f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(getColor(R.color.text_secondary))
-            setPadding(dp(10), dp(5), dp(10), dp(5))
-            visibility = View.GONE
-            setOnClickListener { agentManager.unloadNow() }
         }
 
         val tabParams = LinearLayout.LayoutParams(
@@ -521,9 +590,6 @@ class MainActivity : Activity() {
         ).apply { marginEnd = dp(6) }
         row.addView(tabReflex, tabParams)
         row.addView(tabChat, tabParams)
-        row.addView(View(this), LinearLayout.LayoutParams(0, 0, 1f))
-        row.addView(stopAgentButton)
-        row.addView(unloadAgentButton)
         styleTabs()
         return row
     }
@@ -531,6 +597,9 @@ class MainActivity : Activity() {
     private fun selectTab(chat: Boolean) {
         onChatTab = chat
         styleTabs()
+        if (::inputView.isInitialized) {
+            inputView.hint = if (chat) "Ask Maddy or research a PDF…" else "Tell Maddy what to do…"
+        }
         if (chat) {
             agentManager.onChatTabOpened()
         }
@@ -567,15 +636,18 @@ class MainActivity : Activity() {
 
         val bubble = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(9), dp(12), dp(10))
-            background = roundedBackground(
-                getColor(if (isUser) R.color.bubble_you else R.color.bubble_maddy),
-            )
+            setPadding(dp(13), dp(9), dp(13), dp(10))
+            background = if (isUser) {
+                glassBackground(16, getColor(R.color.bubble_you), getColor(R.color.glass_card), getColor(R.color.accent))
+            } else {
+                glassBackground(16, getColor(R.color.glass_card_bright), getColor(R.color.bubble_maddy), getColor(R.color.glass_border))
+            }
+            elevation = dp(1).toFloat()
         }
 
         bubble.addView(TextView(this).apply {
             text = "$who · ${clock()}"
-            setTextColor(getColor(R.color.text_secondary))
+            setTextColor(if (isUser) getColor(R.color.accent) else getColor(R.color.text_secondary))
             textSize = 10f
             letterSpacing = 0.06f
         })
@@ -598,6 +670,7 @@ class MainActivity : Activity() {
             ),
         )
         chatContainer.addView(row)
+        if (isUser) lastUserBubbleText = body
         scrollChatToBottom()
         return bodyView
     }
@@ -628,7 +701,7 @@ class MainActivity : Activity() {
                 }
 
                 override fun onStreamStart() {
-                    if (::stopAgentButton.isInitialized) stopAgentButton.visibility = View.VISIBLE
+                    updateGenerating(true)
                     streamingBubbleText = addBubble(LABEL_MADDY, "…")
                 }
 
@@ -641,7 +714,7 @@ class MainActivity : Activity() {
                 }
 
                 override fun onStreamComplete(finalText: String) {
-                    if (::stopAgentButton.isInitialized) stopAgentButton.visibility = View.GONE
+                    updateGenerating(false)
                     val target = streamingBubbleText
                     if (target != null) {
                         target.text = finalText
@@ -663,14 +736,38 @@ class MainActivity : Activity() {
                 override fun onStatusMessage(message: String) {
                     log(message)
                     addBubble(LABEL_MADDY, message)
-                    if (!MaddyLlmEngine.isLoaded() && ::stopAgentButton.isInitialized) {
-                        stopAgentButton.visibility = View.GONE
+                    if (!agentManager.isGenerating() || !MaddyLlmEngine.isLoaded()) {
+                        updateGenerating(false)
                         finishWakeSession()
                     }
                 }
 
                 override fun onDuplicatesFound(scan: NeedleRouter.DuplicateScan) {
-                    showDuplicatePreview(scan)
+                    addDuplicateCard(scan)
+                }
+
+                override fun onPdfMatchesFound(query: String, matches: List<NeedleRouter.PdfMatch>) {
+                    addPdfMatchCard(query, matches)
+                }
+
+                override fun onToolActivity(label: String?) {
+                    updateToolBadge(label)
+                }
+
+                override fun onMetricsUpdated(metrics: MaddyLlmEngine.Metrics) {
+                    val line = String.format(
+                        Locale.US,
+                        "2B Speed · TTFT: %.0f ms · %.1f tok/s (%d tok, KV %d/%d)",
+                        metrics.ttftMs,
+                        metrics.tokPerSec,
+                        metrics.tokens,
+                        metrics.prefixReused,
+                        metrics.prefixReused + metrics.promptEval,
+                    )
+                    if (::speedTelemetryText.isInitialized) {
+                        speedTelemetryText.text = line
+                    }
+                    Log.d(TAG, line)
                 }
             },
         )
@@ -686,14 +783,303 @@ class MainActivity : Activity() {
         }
         agentDot.setTextColor(color)
         agentText.setTextColor(color)
-        agentText.text = "2B Agent · ${state.badge}"
+        agentText.text = state.badge
         if (::unloadAgentButton.isInitialized) {
-            unloadAgentButton.visibility =
-                if (state == MaddyAgentManager.AgentState.LOADED) View.VISIBLE else View.GONE
+            unloadAgentButton.visibility = when (state) {
+                MaddyAgentManager.AgentState.LOADED,
+                MaddyAgentManager.AgentState.LOADING -> View.VISIBLE
+                else -> View.GONE
+            }
         }
         if (!detail.isNullOrBlank()) {
             log("2B Agent: $detail")
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Inline tool badge & interactive action cards inside chat.
+    // -----------------------------------------------------------------------
+
+    private fun updateToolBadge(label: String?) {
+        if (!::chatContainer.isInitialized) return
+        val existing = toolBadgeRow
+        if (label.isNullOrBlank()) {
+            if (existing != null) {
+                chatContainer.removeView(existing)
+                toolBadgeRow = null
+            }
+            return
+        }
+
+        if (existing != null) {
+            val textView = existing.getChildAt(1) as? TextView
+            textView?.text = label
+            scrollChatToBottom()
+            return
+        }
+
+        val badge = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            background = glassBackground(
+                18,
+                getColor(R.color.accent_soft),
+                getColor(R.color.glass_card),
+                getColor(R.color.accent),
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(4)
+                bottomMargin = dp(4)
+            }
+        }
+        badge.addView(TextView(this).apply {
+            text = "●"
+            textSize = 10f
+            setTextColor(getColor(R.color.accent))
+            setPadding(0, 0, dp(7), 0)
+        })
+        badge.addView(TextView(this).apply {
+            text = label
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextColor(getColor(R.color.text_primary))
+        })
+        toolBadgeRow = badge
+        chatContainer.addView(badge)
+        scrollChatToBottom()
+    }
+
+    private fun addDuplicateCard(scan: NeedleRouter.DuplicateScan) {
+        if (!::chatContainer.isInitialized || !scan.ok || scan.groups.isEmpty()) return
+
+        val extraCount = scan.groups.sumOf { (it.paths.size - 1).coerceAtLeast(0) }
+        val reclaimableBytes = scan.groups.sumOf { group ->
+            group.size * (group.paths.size - 1).coerceAtLeast(0)
+        }
+        val folderLabel = File(scan.folder).name.ifBlank { scan.folder }
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = glassBackground(
+                18,
+                getColor(R.color.glass_card_bright),
+                getColor(R.color.glass_card),
+                getColor(R.color.glass_border),
+            )
+            elevation = dp(2).toFloat()
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(6)
+                bottomMargin = dp(6)
+            }
+        }
+
+        card.addView(TextView(this).apply {
+            text = "Duplicates in $folderLabel"
+            setTextColor(getColor(R.color.text_primary))
+            textSize = 15f
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        card.addView(TextView(this).apply {
+            text = "${scan.groups.size} group(s) · $extraCount extra copy/copies · ${formatBytes(reclaimableBytes)} reclaimable"
+            setTextColor(getColor(R.color.accent))
+            textSize = 12f
+            setPadding(0, dp(2), 0, dp(8))
+        })
+
+        val checkboxes = mutableListOf<Pair<CheckBox, String>>()
+        val deleteButton = pillButton("Delete Selected", getColor(R.color.danger)).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+        }
+
+        fun refreshDeleteButton() {
+            val selectedCount = checkboxes.count { it.first.isChecked }
+            deleteButton.isEnabled = selectedCount > 0
+            deleteButton.alpha = if (selectedCount > 0) 1f else 0.45f
+            deleteButton.text = if (selectedCount > 0) {
+                "Delete Selected ($selectedCount)"
+            } else {
+                "Delete Selected"
+            }
+        }
+
+        for ((groupIndex, group) in scan.groups.withIndex()) {
+            card.addView(TextView(this).apply {
+                text = "Group ${groupIndex + 1} · ${formatBytes(group.size)} each"
+                setTextColor(getColor(R.color.text_secondary))
+                textSize = 11f
+                setTypeface(typeface, Typeface.BOLD)
+                setPadding(0, dp(6), 0, dp(2))
+            })
+
+            for ((copyIndex, path) in group.paths.withIndex()) {
+                val displayPath = path.removePrefix(STORAGE_ROOT_PREFIX)
+                val suffix = if (copyIndex == 0) " (original — keep)" else ""
+                val box = CheckBox(this).apply {
+                    text = "$displayPath$suffix"
+                    textSize = 12f
+                    setTextColor(
+                        getColor(if (copyIndex == 0) R.color.text_secondary else R.color.text_primary),
+                    )
+                    // Keep the first copy unchecked as the original; extras are pre-selected
+                    // for review only (never auto-deleted without confirmation).
+                    isChecked = copyIndex > 0
+                    setOnCheckedChangeListener { _, _ -> refreshDeleteButton() }
+                }
+                checkboxes += box to path
+                card.addView(box)
+            }
+        }
+
+        refreshDeleteButton()
+
+        deleteButton.setOnClickListener {
+            val selected = checkboxes.filter { it.first.isChecked }.map { it.second }
+            if (selected.isEmpty() || isFinishing || isDestroyed) return@setOnClickListener
+            val dialog = AlertDialog.Builder(this)
+                .setTitle("Delete ${selected.size} duplicate file(s)?")
+                .setMessage("This permanently deletes only the checked copies. Unchecked originals stay untouched.")
+                .setPositiveButton("Delete") { _, _ ->
+                    deleteButton.isEnabled = false
+                    deleteButton.alpha = 0.45f
+                    checkboxes.forEach { it.first.isEnabled = false }
+                    worker.execute {
+                        val report = runCatching { actions.deleteFiles(selected) }
+                            .getOrElse { error ->
+                                DeviceActions.ActionReport(
+                                    ok = false,
+                                    log = "delete_files failed: ${error.message}",
+                                    message = "Delete failed: ${error.message}",
+                                )
+                            }
+                        main.post {
+                            finishWithReply(Outcome(log = report.log, message = report.message))
+                        }
+                    }
+                }
+                .setNegativeButton("Cancel", null)
+                .create()
+            dialog.show()
+        }
+
+        val actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            setPadding(0, dp(10), 0, 0)
+        }
+        actionRow.addView(deleteButton)
+        card.addView(actionRow)
+
+        chatContainer.addView(card)
+        scrollChatToBottom()
+    }
+
+    private fun addPdfMatchCard(query: String, matches: List<NeedleRouter.PdfMatch>) {
+        if (!::chatContainer.isInitialized || matches.isEmpty()) return
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = glassBackground(
+                18,
+                getColor(R.color.glass_card_bright),
+                getColor(R.color.glass_card),
+                getColor(R.color.glass_border),
+            )
+            elevation = dp(2).toFloat()
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(6)
+                bottomMargin = dp(6)
+            }
+        }
+
+        card.addView(TextView(this).apply {
+            val title = if (query.isBlank()) "PDF Matches" else "PDF Matches · \"$query\""
+            text = title
+            setTextColor(getColor(R.color.text_primary))
+            textSize = 14f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, 0, 0, dp(6))
+        })
+
+        for (match in matches.take(8)) {
+            val chip = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                background = glassBackground(
+                    14,
+                    getColor(R.color.surface),
+                    getColor(R.color.glass_card),
+                    getColor(R.color.glass_border),
+                )
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = dp(6) }
+            }
+
+            chip.addView(TextView(this).apply {
+                text = match.filename
+                setTextColor(getColor(R.color.text_primary))
+                textSize = 13f
+                setTypeface(typeface, Typeface.BOLD)
+            })
+            val folderDisplay = match.folder.removePrefix(STORAGE_ROOT_PREFIX)
+            if (folderDisplay.isNotBlank()) {
+                chip.addView(TextView(this).apply {
+                    text = folderDisplay
+                    setTextColor(getColor(R.color.text_secondary))
+                    textSize = 11f
+                    setPadding(0, dp(1), 0, dp(6))
+                })
+            }
+
+            val buttons = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.END
+            }
+            val openBtn = pillButton("Open", getColor(R.color.text_primary)).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { marginEnd = dp(6) }
+                setOnClickListener {
+                    worker.execute {
+                        val report = actions.openPdfByPath(match.path)
+                        main.post {
+                            finishWithReply(Outcome(log = report.log, message = report.message))
+                        }
+                    }
+                }
+            }
+            val summarizeBtn = pillButton("Summarize", getColor(R.color.accent)).apply {
+                setOnClickListener {
+                    selectTab(chat = true)
+                    val prompt =
+                        "Summarize the PDF at exact path \"${match.path}\". Call read_pdf_text with that path first."
+                    addBubble(LABEL_YOU, "Summarize ${match.filename}")
+                    agentManager.submitPrompt(prompt)
+                }
+            }
+            buttons.addView(openBtn)
+            buttons.addView(summarizeBtn)
+            chip.addView(buttons)
+            card.addView(chip)
+        }
+
+        chatContainer.addView(card)
+        scrollChatToBottom()
     }
 
     // -----------------------------------------------------------------------
@@ -764,7 +1150,7 @@ class MainActivity : Activity() {
 
     private fun speak(reply: String): Boolean {
         if (!voiceReplyOn || !ttsReady) return false
-        val text = reply.trim()
+        val text = MaddyAgentManager.sanitizeOutput(reply)
         if (text.isEmpty()) return false
         val engine = tts ?: return false
         val utteranceId = "$UTTERANCE_ID-${++utteranceCounter}"
@@ -806,7 +1192,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun styleVoiceChip() = styleChip(voiceChip, voiceReplyOn, "Voice Reply")
+    private fun styleVoiceChip() = styleChip(voiceChip, voiceReplyOn, "TTS")
 
     private fun styleWakeChip() = styleChip(wakeChip, wakeWordOn, "Wake Word")
 
@@ -814,11 +1200,7 @@ class MainActivity : Activity() {
         val color = getColor(if (on) R.color.accent else R.color.text_secondary)
         chip.text = "$label: ${if (on) "ON" else "OFF"}"
         chip.setTextColor(color)
-        chip.background = GradientDrawable().apply {
-            setColor(getColor(R.color.surface))
-            cornerRadius = dp(20).toFloat()
-            setStroke(dp(1), color)
-        }
+        chip.background = glassBackground(20, getColor(R.color.glass_card_bright), getColor(R.color.glass_card), color)
     }
 
     // -----------------------------------------------------------------------

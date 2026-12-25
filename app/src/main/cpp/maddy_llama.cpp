@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -17,11 +19,33 @@
 
 namespace {
 
+constexpr int32_t kDefaultThreads = 4;  // 4x Cortex-A720 big cores on Snapdragon 6 Gen 4.
+constexpr int32_t kDefaultBatch = 256;
+constexpr int32_t kDefaultCtx = 2048;
+
+const char* kStopStrings[] = {
+    "<|im_end|>",
+    "<|endoftext|>",
+    "</s>",
+};
+
 std::mutex g_mutex;
 llama_model* g_model = nullptr;
 llama_context* g_ctx = nullptr;
 bool g_backend_initialized = false;
 std::atomic<bool> g_stop_requested{false};
+
+// Tracks the exact token sequence currently stored in seq 0 of the KV cache so
+// repeated system prompts and sliding-window prefixes are not re-prefilled.
+std::vector<llama_token> g_cached_tokens;
+
+// Last generation telemetry for the Debug drawer.
+std::mutex g_metrics_mutex;
+double g_last_ttft_ms = 0.0;
+double g_last_tok_per_s = 0.0;
+int32_t g_last_gen_tokens = 0;
+int32_t g_last_prefix_reused = 0;
+int32_t g_last_prompt_eval = 0;
 
 void llama_log_callback(ggml_log_level level, const char* text, void* /*user_data*/) {
     if (!text) return;
@@ -40,7 +64,15 @@ void llama_log_callback(ggml_log_level level, const char* text, void* /*user_dat
     }
 }
 
+void reset_kv_cache_locked() {
+    g_cached_tokens.clear();
+    if (g_ctx) {
+        llama_memory_clear(llama_get_memory(g_ctx), true);
+    }
+}
+
 void free_locked() {
+    g_cached_tokens.clear();
     if (g_ctx) {
         llama_free(g_ctx);
         g_ctx = nullptr;
@@ -49,6 +81,18 @@ void free_locked() {
         llama_model_free(g_model);
         g_model = nullptr;
     }
+}
+
+// Finds the earliest stop string inside `generated`.
+size_t find_stop_string(const std::string& generated) {
+    size_t best = std::string::npos;
+    for (const char* stop : kStopStrings) {
+        const size_t pos = generated.find(stop);
+        if (pos != std::string::npos && (best == std::string::npos || pos < best)) {
+            best = pos;
+        }
+    }
+    return best;
 }
 
 // Convert complete UTF-8 sequences into UTF-16 so Android CheckJNI never aborts
@@ -83,14 +127,12 @@ void emit_complete_utf8(
             len = 4;
             cp = b0 & 0x07;
         } else {
-            // Invalid leading byte; skip safely.
             ++i;
             continue;
         }
 
         if (i + len > n) {
             if (!flush_all) break;
-            // Trailing truncated sequence on flush; drop it.
             i = n;
             break;
         }
@@ -132,6 +174,21 @@ void emit_complete_utf8(
     }
 }
 
+void store_metrics(
+    double ttft_ms,
+    double tok_per_s,
+    int32_t gen_tokens,
+    int32_t prefix_reused,
+    int32_t prompt_eval
+) {
+    std::lock_guard<std::mutex> lock(g_metrics_mutex);
+    g_last_ttft_ms = ttft_ms;
+    g_last_tok_per_s = tok_per_s;
+    g_last_gen_tokens = gen_tokens;
+    g_last_prefix_reused = prefix_reused;
+    g_last_prompt_eval = prompt_eval;
+}
+
 std::string jstring_to_std(JNIEnv* env, jstring value) {
     if (!value) return {};
     const char* chars = env->GetStringUTFChars(value, nullptr);
@@ -169,7 +226,6 @@ Java_com_maddy_control_MaddyLlmEngine_nativeLoadModel(
 
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = 0;
-    // Page weights directly from storage instead of copying into anonymous heap RAM.
     mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
 
     LOGI("Loading GGUF via mmap: %s", path.c_str());
@@ -180,12 +236,13 @@ Java_com_maddy_control_MaddyLlmEngine_nativeLoadModel(
     }
 
     llama_context_params cparams = llama_context_default_params();
-    const int32_t ctx_len = context_size > 0 ? static_cast<int32_t>(context_size) : 2048;
-    const int32_t n_threads = threads > 0 ? static_cast<int32_t>(threads) : 4;
+    const int32_t ctx_len = context_size > 0 ? static_cast<int32_t>(context_size) : kDefaultCtx;
+    const int32_t n_threads = threads > 0 ? static_cast<int32_t>(threads) : kDefaultThreads;
     cparams.n_ctx = static_cast<uint32_t>(ctx_len);
-    cparams.n_batch = static_cast<uint32_t>(std::min(ctx_len, 512));
+    cparams.n_batch = static_cast<uint32_t>(std::min(ctx_len, kDefaultBatch));
     cparams.n_threads = n_threads;
     cparams.n_threads_batch = n_threads;
+    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
 
     g_ctx = llama_init_from_model(g_model, cparams);
     if (!g_ctx) {
@@ -194,7 +251,8 @@ Java_com_maddy_control_MaddyLlmEngine_nativeLoadModel(
         return JNI_FALSE;
     }
 
-    LOGI("Loaded GGUF successfully (n_ctx=%d, threads=%d, load_mode=mmap)", ctx_len, n_threads);
+    LOGI("Loaded GGUF (n_ctx=%d, n_batch=%u, threads=%d, flash_attn=ON, load_mode=mmap)",
+         ctx_len, cparams.n_batch, n_threads);
     return JNI_TRUE;
 }
 
@@ -233,9 +291,9 @@ Java_com_maddy_control_MaddyLlmEngine_nativeGenerateStream(
         return;
     }
 
-    llama_memory_clear(llama_get_memory(g_ctx), true);
+    const auto t_start = std::chrono::steady_clock::now();
 
-    // First pass sizes the token buffer; parse_special allows ChatML markers.
+    // First pass sizes the token buffer; parse_special recognizes ChatML & <think> markers.
     const int32_t needed = -llama_tokenize(
         vocab,
         prompt.c_str(),
@@ -274,19 +332,46 @@ Java_com_maddy_control_MaddyLlmEngine_nativeGenerateStream(
         LOGW("Prompt truncated to fit context window (%d tokens)", max_prompt);
     }
 
-    // Prefill prompt in n_batch chunks.
+    // Reuse the matching KV-cache prefix (system prompt + recent turns).
+    size_t common_prefix = 0;
+    const size_t max_common = std::min(g_cached_tokens.size(), tokens.size());
+    while (common_prefix < max_common && g_cached_tokens[common_prefix] == tokens[common_prefix]) {
+        ++common_prefix;
+    }
+    if (common_prefix == tokens.size() && common_prefix > 0) {
+        // Always evaluate at least one token so fresh logits exist at the end.
+        --common_prefix;
+    }
+
+    llama_memory_t mem = llama_get_memory(g_ctx);
+    if (common_prefix == 0) {
+        llama_memory_clear(mem, true);
+    } else if (common_prefix < g_cached_tokens.size()) {
+        if (!llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(common_prefix), -1)) {
+            LOGW("Partial KV trim failed; clearing KV cache");
+            common_prefix = 0;
+            llama_memory_clear(mem, true);
+        }
+    }
+
     const int32_t n_batch = static_cast<int32_t>(llama_n_batch(g_ctx));
-    for (size_t offset = 0; offset < tokens.size(); offset += static_cast<size_t>(n_batch)) {
-        if (g_stop_requested.load()) return;
+    const int32_t prompt_eval_count = static_cast<int32_t>(tokens.size() - common_prefix);
+    for (size_t offset = common_prefix; offset < tokens.size(); offset += static_cast<size_t>(n_batch)) {
+        if (g_stop_requested.load()) {
+            g_cached_tokens.assign(tokens.begin(), tokens.begin() + static_cast<ptrdiff_t>(offset));
+            return;
+        }
         const int32_t chunk = static_cast<int32_t>(
             std::min(static_cast<size_t>(n_batch), tokens.size() - offset)
         );
         llama_batch batch = llama_batch_get_one(tokens.data() + offset, chunk);
         if (llama_decode(g_ctx, batch) != 0) {
             LOGE("Prompt prefill llama_decode failed");
+            reset_kv_cache_locked();
             return;
         }
     }
+    g_cached_tokens = tokens;
 
     llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
     llama_sampler* sampler = llama_sampler_chain_init(sparams);
@@ -294,12 +379,18 @@ Java_com_maddy_control_MaddyLlmEngine_nativeGenerateStream(
     llama_sampler_chain_add(sampler, llama_sampler_init_top_p(0.90f, 1));
     llama_sampler_chain_add(sampler, llama_sampler_init_dist(42u));
 
-    const int32_t limit = max_tokens > 0 ? std::min<int32_t>(max_tokens, 2048) : 512;
+    const int32_t limit = max_tokens > 0 ? std::min<int32_t>(max_tokens, 2048) : 192;
     const int32_t remaining = std::max(0, n_ctx - static_cast<int32_t>(tokens.size()));
     const int32_t steps = std::min(limit, remaining);
 
     std::string pending_utf8;
+    std::string generated_total;
+    size_t emitted_bytes = 0;
     char piece_buf[256];
+
+    bool got_first_token = false;
+    auto t_first_token = t_start;
+    int32_t gen_tokens = 0;
 
     for (int32_t step = 0; step < steps; ++step) {
         if (g_stop_requested.load()) break;
@@ -307,30 +398,122 @@ Java_com_maddy_control_MaddyLlmEngine_nativeGenerateStream(
         llama_token next = llama_sampler_sample(sampler, g_ctx, -1);
         llama_sampler_accept(sampler, next);
 
+        if (!got_first_token) {
+            t_first_token = std::chrono::steady_clock::now();
+            got_first_token = true;
+        }
+
         if (llama_vocab_is_eog(vocab, next)) break;
 
         const int32_t n_chars = llama_token_to_piece(
             vocab, next, piece_buf, static_cast<int32_t>(sizeof(piece_buf)), 0, false
         );
         if (n_chars > 0) {
-            pending_utf8.append(piece_buf, static_cast<size_t>(n_chars));
-            emit_complete_utf8(env, callback, on_token, pending_utf8, false);
+            generated_total.append(piece_buf, static_cast<size_t>(n_chars));
+            const size_t stop_pos = find_stop_string(generated_total);
+            if (stop_pos != std::string::npos) {
+                if (stop_pos > emitted_bytes) {
+                    pending_utf8.append(
+                        generated_total.data() + emitted_bytes,
+                        stop_pos - emitted_bytes
+                    );
+                    emit_complete_utf8(env, callback, on_token, pending_utf8, true);
+                    emitted_bytes = stop_pos;
+                }
+                break;
+            }
+            // Hold back the tail that could be the prefix of a stop string (<|endoftext|> = 13 bytes).
+            constexpr size_t kGuardBytes = 13;
+            const size_t safe_end = generated_total.size() > kGuardBytes
+                ? generated_total.size() - kGuardBytes
+                : 0;
+            if (safe_end > emitted_bytes) {
+                pending_utf8.append(
+                    generated_total.data() + emitted_bytes,
+                    safe_end - emitted_bytes
+                );
+                emit_complete_utf8(env, callback, on_token, pending_utf8, false);
+                emitted_bytes = safe_end;
+            }
         }
 
+        ++gen_tokens;
         if (g_stop_requested.load()) break;
 
         llama_batch batch = llama_batch_get_one(&next, 1);
         if (llama_decode(g_ctx, batch) != 0) {
             LOGE("Generation llama_decode failed at step %d", step);
+            reset_kv_cache_locked();
             break;
+        }
+        g_cached_tokens.push_back(next);
+    }
+
+    if (!g_stop_requested.load() && emitted_bytes < generated_total.size()) {
+        const size_t stop_pos = find_stop_string(generated_total);
+        const size_t final_end = stop_pos != std::string::npos ? stop_pos : generated_total.size();
+        if (final_end > emitted_bytes) {
+            pending_utf8.append(
+                generated_total.data() + emitted_bytes,
+                final_end - emitted_bytes
+            );
+        }
+        if (!pending_utf8.empty()) {
+            emit_complete_utf8(env, callback, on_token, pending_utf8, true);
         }
     }
 
-    if (!g_stop_requested.load() && !pending_utf8.empty()) {
-        emit_complete_utf8(env, callback, on_token, pending_utf8, true);
-    }
+    const auto t_end = std::chrono::steady_clock::now();
+    const double ttft_ms = got_first_token
+        ? std::chrono::duration<double, std::milli>(t_first_token - t_start).count()
+        : 0.0;
+    const double gen_ms = got_first_token
+        ? std::chrono::duration<double, std::milli>(t_end - t_first_token).count()
+        : 0.0;
+    const double tok_per_s = (gen_tokens > 0 && gen_ms > 0.0)
+        ? (static_cast<double>(gen_tokens) * 1000.0 / gen_ms)
+        : 0.0;
+
+    store_metrics(
+        ttft_ms,
+        tok_per_s,
+        gen_tokens,
+        static_cast<int32_t>(common_prefix),
+        prompt_eval_count
+    );
+    LOGI("Metrics: TTFT=%.1f ms, %.2f tok/s (%d tok, kv_reused=%zu, prompt_eval=%d)",
+         ttft_ms, tok_per_s, gen_tokens, common_prefix, prompt_eval_count);
 
     llama_sampler_free(sampler);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_maddy_control_MaddyLlmEngine_nativeGetLastMetrics(JNIEnv* env, jobject /*thiz*/) {
+    double ttft_ms;
+    double tok_per_s;
+    int32_t gen_tokens;
+    int32_t prefix_reused;
+    int32_t prompt_eval;
+    {
+        std::lock_guard<std::mutex> lock(g_metrics_mutex);
+        ttft_ms = g_last_ttft_ms;
+        tok_per_s = g_last_tok_per_s;
+        gen_tokens = g_last_gen_tokens;
+        prefix_reused = g_last_prefix_reused;
+        prompt_eval = g_last_prompt_eval;
+    }
+    char json[256];
+    std::snprintf(
+        json,
+        sizeof(json),
+        "{\"ttft_ms\":%.1f,\"tok_per_s\":%.2f,\"tokens\":%d,\"prefix_reused\":%d,\"prompt_eval\":%d}",
+        ttft_ms,
+        tok_per_s,
+        gen_tokens,
+        prefix_reused,
+        prompt_eval
+    );
+    return env->NewStringUTF(json);
 }
 
 extern "C" JNIEXPORT void JNICALL
