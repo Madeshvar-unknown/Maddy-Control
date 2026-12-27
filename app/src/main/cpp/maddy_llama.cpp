@@ -2,14 +2,18 @@
 
 #include <android/log.h>
 #include <jni.h>
+#include <sched.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <fstream>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #define LOG_TAG "MaddyLlama"
@@ -42,10 +46,58 @@ std::vector<llama_token> g_cached_tokens;
 // Last generation telemetry for the Debug drawer.
 std::mutex g_metrics_mutex;
 double g_last_ttft_ms = 0.0;
+double g_last_pp_tok_per_s = 0.0;
 double g_last_tok_per_s = 0.0;
 int32_t g_last_gen_tokens = 0;
 int32_t g_last_prefix_reused = 0;
 int32_t g_last_prompt_eval = 0;
+int32_t g_active_threads = kDefaultThreads;
+
+// Pin the current thread to the top 4 highest-frequency (Cortex-A720) cores
+// when allowed by the kernel/SELinux. Fails gracefully if restricted.
+void pin_current_thread_to_big_cores() {
+    const long n_cpus_long = sysconf(_SC_NPROCESSORS_CONF);
+    if (n_cpus_long <= 0) return;
+    const int n_cpus = static_cast<int>(std::min<long>(n_cpus_long, CPU_SETSIZE));
+    if (n_cpus <= 4) return;
+
+    std::vector<std::pair<int64_t, int>> cpu_freqs;
+    cpu_freqs.reserve(static_cast<size_t>(n_cpus));
+    for (int cpu = 0; cpu < n_cpus; ++cpu) {
+        std::string path = "/sys/devices/system/cpu/cpu" + std::to_string(cpu) +
+            "/cpufreq/cpuinfo_max_freq";
+        std::ifstream f(path);
+        int64_t freq = 0;
+        if (f >> freq) {
+            cpu_freqs.emplace_back(freq, cpu);
+        }
+    }
+    if (cpu_freqs.size() < 4) {
+        LOGW("Could not read cpufreq for big-core pinning (found %zu CPUs)", cpu_freqs.size());
+        return;
+    }
+
+    std::sort(cpu_freqs.begin(), cpu_freqs.end(), [](const auto& a, const auto& b) {
+        if (a.first != b.first) return a.first > b.first;
+        return a.second > b.second;
+    });
+
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    std::string list;
+    for (int i = 0; i < 4; ++i) {
+        const int core = cpu_freqs[static_cast<size_t>(i)].second;
+        CPU_SET(core, &set);
+        if (!list.empty()) list += ",";
+        list += std::to_string(core);
+    }
+
+    if (sched_setaffinity(0, sizeof(set), &set) == 0) {
+        LOGI("Pinned generation thread to big cores: %s", list.c_str());
+    } else {
+        LOGW("sched_setaffinity restricted on this device; continuing without core pinning");
+    }
+}
 
 void llama_log_callback(ggml_log_level level, const char* text, void* /*user_data*/) {
     if (!text) return;
@@ -176,17 +228,21 @@ void emit_complete_utf8(
 
 void store_metrics(
     double ttft_ms,
+    double pp_tok_per_s,
     double tok_per_s,
     int32_t gen_tokens,
     int32_t prefix_reused,
-    int32_t prompt_eval
+    int32_t prompt_eval,
+    int32_t threads
 ) {
     std::lock_guard<std::mutex> lock(g_metrics_mutex);
     g_last_ttft_ms = ttft_ms;
+    g_last_pp_tok_per_s = pp_tok_per_s;
     g_last_tok_per_s = tok_per_s;
     g_last_gen_tokens = gen_tokens;
     g_last_prefix_reused = prefix_reused;
     g_last_prompt_eval = prompt_eval;
+    g_active_threads = threads;
 }
 
 std::string jstring_to_std(JNIEnv* env, jstring value) {
@@ -243,6 +299,9 @@ Java_com_maddy_control_MaddyLlmEngine_nativeLoadModel(
     cparams.n_threads = n_threads;
     cparams.n_threads_batch = n_threads;
     cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    g_active_threads = n_threads;
+
+    pin_current_thread_to_big_cores();
 
     g_ctx = llama_init_from_model(g_model, cparams);
     if (!g_ctx) {
@@ -292,6 +351,7 @@ Java_com_maddy_control_MaddyLlmEngine_nativeGenerateStream(
     }
 
     const auto t_start = std::chrono::steady_clock::now();
+    pin_current_thread_to_big_cores();
 
     // First pass sizes the token buffer; parse_special recognizes ChatML & <think> markers.
     const int32_t needed = -llama_tokenize(
@@ -390,6 +450,7 @@ Java_com_maddy_control_MaddyLlmEngine_nativeGenerateStream(
 
     bool got_first_token = false;
     auto t_first_token = t_start;
+    auto t_last_token = t_start;
     int32_t gen_tokens = 0;
 
     for (int32_t step = 0; step < steps; ++step) {
@@ -398,9 +459,13 @@ Java_com_maddy_control_MaddyLlmEngine_nativeGenerateStream(
         llama_token next = llama_sampler_sample(sampler, g_ctx, -1);
         llama_sampler_accept(sampler, next);
 
+        const auto t_now = std::chrono::steady_clock::now();
         if (!got_first_token) {
-            t_first_token = std::chrono::steady_clock::now();
+            t_first_token = t_now;
+            t_last_token = t_now;
             got_first_token = true;
+        } else {
+            t_last_token = t_now;
         }
 
         if (llama_vocab_is_eog(vocab, next)) break;
@@ -463,55 +528,81 @@ Java_com_maddy_control_MaddyLlmEngine_nativeGenerateStream(
         }
     }
 
-    const auto t_end = std::chrono::steady_clock::now();
     const double ttft_ms = got_first_token
         ? std::chrono::duration<double, std::milli>(t_first_token - t_start).count()
         : 0.0;
-    const double gen_ms = got_first_token
-        ? std::chrono::duration<double, std::milli>(t_end - t_first_token).count()
+    const double pp_tok_per_s = (prompt_eval_count > 0 && ttft_ms > 0.0)
+        ? (static_cast<double>(prompt_eval_count) * 1000.0 / ttft_ms)
         : 0.0;
-    const double tok_per_s = (gen_tokens > 0 && gen_ms > 0.0)
-        ? (static_cast<double>(gen_tokens) * 1000.0 / gen_ms)
+    // Pure decode throughput: (generated_tokens - 1) / (last_token_time - first_token_time).
+    const double decode_ms = got_first_token
+        ? std::chrono::duration<double, std::milli>(t_last_token - t_first_token).count()
+        : 0.0;
+    const double tok_per_s = (gen_tokens > 1 && decode_ms > 0.0)
+        ? (static_cast<double>(gen_tokens - 1) * 1000.0 / decode_ms)
         : 0.0;
 
     store_metrics(
         ttft_ms,
+        pp_tok_per_s,
         tok_per_s,
         gen_tokens,
         static_cast<int32_t>(common_prefix),
-        prompt_eval_count
+        prompt_eval_count,
+        g_active_threads
     );
-    LOGI("Metrics: TTFT=%.1f ms, %.2f tok/s (%d tok, kv_reused=%zu, prompt_eval=%d)",
-         ttft_ms, tok_per_s, gen_tokens, common_prefix, prompt_eval_count);
+    LOGI("Metrics: TTFT=%.1f ms (pp=%.2f tok/s), decode=%.2f tok/s (%d tok in %.1f ms, threads=%d, kv_reused=%zu, prompt_eval=%d)",
+         ttft_ms, pp_tok_per_s, tok_per_s, gen_tokens, decode_ms, g_active_threads, common_prefix, prompt_eval_count);
 
     llama_sampler_free(sampler);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_maddy_control_MaddyLlmEngine_nativeSetThreads(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jint threads
+) {
+    const int32_t n_threads = threads > 0 ? std::min<int32_t>(threads, 8) : kDefaultThreads;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_active_threads = n_threads;
+    if (g_ctx) {
+        llama_set_n_threads(g_ctx, n_threads, n_threads);
+    }
+    LOGI("Set llama.cpp threads=%d", n_threads);
 }
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_maddy_control_MaddyLlmEngine_nativeGetLastMetrics(JNIEnv* env, jobject /*thiz*/) {
     double ttft_ms;
+    double pp_tok_per_s;
     double tok_per_s;
     int32_t gen_tokens;
     int32_t prefix_reused;
     int32_t prompt_eval;
+    int32_t threads;
     {
         std::lock_guard<std::mutex> lock(g_metrics_mutex);
         ttft_ms = g_last_ttft_ms;
+        pp_tok_per_s = g_last_pp_tok_per_s;
         tok_per_s = g_last_tok_per_s;
         gen_tokens = g_last_gen_tokens;
         prefix_reused = g_last_prefix_reused;
         prompt_eval = g_last_prompt_eval;
+        threads = g_active_threads;
     }
-    char json[256];
+    char json[320];
     std::snprintf(
         json,
         sizeof(json),
-        "{\"ttft_ms\":%.1f,\"tok_per_s\":%.2f,\"tokens\":%d,\"prefix_reused\":%d,\"prompt_eval\":%d}",
+        "{\"ttft_ms\":%.1f,\"pp_tok_per_s\":%.2f,\"tok_per_s\":%.2f,\"tokens\":%d,\"prefix_reused\":%d,\"prompt_eval\":%d,\"threads\":%d}",
         ttft_ms,
+        pp_tok_per_s,
         tok_per_s,
         gen_tokens,
         prefix_reused,
-        prompt_eval
+        prompt_eval,
+        threads
     );
     return env->NewStringUTF(json);
 }

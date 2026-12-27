@@ -26,6 +26,8 @@ object MaddyLlmEngine {
         val tokens: Int,
         val prefixReused: Int,
         val promptEval: Int,
+        val ppTokPerSec: Double = 0.0,
+        val threads: Int = DEFAULT_THREADS,
     )
 
     /** Invoked from native C++ code for each complete UTF-8/UTF-16 token piece. */
@@ -60,6 +62,7 @@ object MaddyLlmEngine {
     )
     private external fun nativeStop()
     private external fun nativeUnload()
+    private external fun nativeSetThreads(threads: Int)
     private external fun nativeGetLastMetrics(): String
 
     fun isNativeAvailable(): Boolean = nativeLoaded
@@ -146,7 +149,15 @@ object MaddyLlmEngine {
             .onFailure { Log.w(TAG, "nativeStop failed: ${it.message}") }
     }
 
-    /** Returns the latest TTFT (ms) and tok/s telemetry recorded by native inference. */
+    /** Updates generation/batch thread count immediately (clamped to 1..8). */
+    fun setThreads(threads: Int) {
+        val clamped = threads.coerceIn(1, 8)
+        if (!nativeLoaded) return
+        runCatching { nativeSetThreads(clamped) }
+            .onFailure { Log.w(TAG, "nativeSetThreads failed: ${it.message}") }
+    }
+
+    /** Returns the latest TTFT (ms), PP tok/s, and pure decode tok/s telemetry. */
     fun getLastMetrics(): Metrics? {
         if (!nativeLoaded) return null
         val raw = runCatching { nativeGetLastMetrics() }.getOrNull() ?: return null
@@ -157,6 +168,8 @@ object MaddyLlmEngine {
             tokens = json.optInt("tokens", 0),
             prefixReused = json.optInt("prefix_reused", 0),
             promptEval = json.optInt("prompt_eval", 0),
+            ppTokPerSec = json.optDouble("pp_tok_per_s", 0.0),
+            threads = json.optInt("threads", DEFAULT_THREADS),
         )
     }
 

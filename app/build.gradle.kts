@@ -23,7 +23,11 @@ android {
                 abiFilters += "arm64-v8a"
                 cppFlags += "-std=c++17"
                 arguments += listOf(
-                    "-DGGML_CPU_KLEIDIAI=ON",
+                    "-DCMAKE_BUILD_TYPE=Release",
+                    "-DMADDY_USE_KLEIDIAI=OFF",
+                    "-DGGML_CPU_KLEIDIAI=OFF",
+                    "-DGGML_CPU_ARM_ARCH=armv8.6-a+dotprod+i8mm+fp16",
+                    "-DGGML_CPU_ALL_VARIANTS=OFF",
                     "-DGGML_NATIVE=OFF",
                     "-DGGML_OPENMP=OFF",
                     "-DGGML_LLAMAFILE=OFF",

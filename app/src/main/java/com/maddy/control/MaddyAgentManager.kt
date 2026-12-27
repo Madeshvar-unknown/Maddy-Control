@@ -61,6 +61,15 @@ class MaddyAgentManager(
     @Volatile private var state: AgentState = AgentState.IDLE
     @Volatile private var backgrounded = false
     @Volatile private var activeModelName: String? = null
+    @Volatile private var configuredThreads: Int = MaddyLlmEngine.DEFAULT_THREADS
+
+    fun setThreads(count: Int) {
+        val clamped = count.coerceIn(1, 8)
+        configuredThreads = clamped
+        MaddyLlmEngine.setThreads(clamped)
+    }
+
+    fun getThreads(): Int = configuredThreads
 
     private val idleUnloadRunnable = Runnable {
         if (!busy.get() && MaddyLlmEngine.isLoaded()) {
@@ -247,10 +256,12 @@ class MaddyAgentManager(
             TAG,
             String.format(
                 Locale.US,
-                "Speed: TTFT %.0f ms · %.1f tok/s (%d tok, kv_reused=%d, eval=%d)",
+                "Speed: TTFT %.0f ms (pp %.1f tok/s) · Decode %.1f tok/s (%d tok, %dt, kv_reused=%d, eval=%d)",
                 metrics.ttftMs,
+                metrics.ppTokPerSec,
                 metrics.tokPerSec,
                 metrics.tokens,
+                metrics.threads,
                 metrics.prefixReused,
                 metrics.promptEval,
             ),
@@ -314,7 +325,7 @@ class MaddyAgentManager(
         val ok = MaddyLlmEngine.loadModel(
             modelPath = modelFile.absolutePath,
             contextSize = MaddyLlmEngine.DEFAULT_CONTEXT_SIZE,
-            threads = MaddyLlmEngine.DEFAULT_THREADS,
+            threads = configuredThreads,
         )
         if (!ok) {
             publishState(AgentState.IDLE, "Failed to load ${modelFile.name}")

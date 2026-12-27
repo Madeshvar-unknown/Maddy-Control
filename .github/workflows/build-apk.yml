@@ -94,7 +94,27 @@ jobs:
           ls -lh "$ASSETS_DIR"
 
       - name: Build debug APK
-        run: ./gradlew assembleDebug --no-daemon --stacktrace
+        run: |
+          set -o pipefail
+          ./gradlew assembleDebug --no-daemon --stacktrace 2>&1 | tee /tmp/gradle-build.log
+
+      - name: Verify native CMake optimization flags
+        run: |
+          echo "=== CMake feature summary ==="
+          grep -E "MaddyLlama:|ARM feature (DOTPROD|MATMUL_INT8|FP16_VECTOR_ARITHMETIC)|KleidiAI" /tmp/gradle-build.log || true
+          echo "=== Checking build.ninja for -O3 ==="
+          NINJA=$(find app/.cxx -path "*arm64-v8a*" -name "build.ninja" | head -n 1)
+          if [ -n "$NINJA" ]; then
+            echo "Found: $NINJA"
+            grep -m 5 -E "FLAGS.*-O3|-O3" "$NINJA" || { echo "ERROR: -O3 not found in $NINJA"; exit 1; }
+          else
+            echo "WARNING: build.ninja not found under app/.cxx"
+          fi
+          echo "=== CMakeCache summary ==="
+          CACHE=$(find app/.cxx -path "*arm64-v8a*" -name "CMakeCache.txt" | head -n 1)
+          if [ -n "$CACHE" ]; then
+            grep -E "^(CMAKE_BUILD_TYPE|GGML_CPU_KLEIDIAI|GGML_CPU_ARM_ARCH|GGML_CPU_ALL_VARIANTS|GGML_NATIVE|MADDY_USE_KLEIDIAI):" "$CACHE" || true
+          fi
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4

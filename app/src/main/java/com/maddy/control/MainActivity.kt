@@ -71,6 +71,8 @@ class MainActivity : Activity() {
     private lateinit var logView: TextView
     private lateinit var modelFileText: TextView
     private lateinit var speedTelemetryText: TextView
+    private lateinit var thread3Button: TextView
+    private lateinit var thread4Button: TextView
     private lateinit var pdfStatsText: TextView
     private lateinit var debugPanel: LinearLayout
     private lateinit var debugHeader: TextView
@@ -86,6 +88,7 @@ class MainActivity : Activity() {
     private lateinit var prefs: SharedPreferences
     private var voiceReplyOn = true
     private var wakeWordOn = false
+    private var llmThreads = MaddyLlmEngine.DEFAULT_THREADS
 
     /** A wake-word permission request is in flight; start the service if granted. */
     private var pendingWakeWordStart = false
@@ -158,6 +161,9 @@ class MainActivity : Activity() {
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
         voiceReplyOn = prefs.getBoolean(KEY_VOICE_REPLY, true)
         wakeWordOn = prefs.getBoolean(KEY_WAKE_WORD, false)
+        llmThreads = prefs.getInt(KEY_LLM_THREADS, MaddyLlmEngine.DEFAULT_THREADS).let {
+            if (it == 3 || it == 4) it else MaddyLlmEngine.DEFAULT_THREADS
+        }
         setContentView(buildDashboard())
         initTts()
         registerWakeStatusReceiver()
@@ -560,8 +566,38 @@ class MainActivity : Activity() {
         }
         content.addView(modelFileText)
 
+        val threadRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        threadRow.addView(TextView(this).apply {
+            text = "CPU Threads: "
+            setTextColor(getColor(R.color.text_secondary))
+            typeface = Typeface.MONOSPACE
+            textSize = 11f
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { marginEnd = dp(6) }
+        })
+        thread3Button = pillButton("3 Threads", getColor(R.color.text_secondary)).apply {
+            setOnClickListener { selectLlmThreads(3) }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { marginEnd = dp(6) }
+        }
+        thread4Button = pillButton("4 Threads", getColor(R.color.text_secondary)).apply {
+            setOnClickListener { selectLlmThreads(4) }
+        }
+        threadRow.addView(thread3Button)
+        threadRow.addView(thread4Button)
+        content.addView(threadRow)
+        styleThreadButtons()
+
         speedTelemetryText = TextView(this).apply {
-            text = "1B Speed · TTFT: — ms · — tok/s"
+            text = "1B Speed · TTFT: — ms · Decode: — tok/s (${llmThreads}t)"
             setTextColor(getColor(R.color.text_secondary))
             typeface = Typeface.MONOSPACE
             textSize = 11f
@@ -583,6 +619,32 @@ class MainActivity : Activity() {
         if (expanded) {
             refreshPdfStats()
             refreshActiveModelInfo()
+        }
+    }
+
+    private fun selectLlmThreads(count: Int) {
+        val chosen = if (count == 3) 3 else 4
+        llmThreads = chosen
+        prefs.edit().putInt(KEY_LLM_THREADS, chosen).apply()
+        if (::agentManager.isInitialized) {
+            agentManager.setThreads(chosen)
+        }
+        styleThreadButtons()
+        log("LLM CPU threads set to $chosen.")
+    }
+
+    private fun styleThreadButtons() {
+        if (!::thread3Button.isInitialized || !::thread4Button.isInitialized) return
+        listOf(thread3Button to 3, thread4Button to 4).forEach { (button, count) ->
+            val active = llmThreads == count
+            val color = getColor(if (active) R.color.accent else R.color.text_secondary)
+            button.setTextColor(color)
+            button.background = glassBackground(
+                16,
+                getColor(if (active) R.color.accent_soft else R.color.glass_card_bright),
+                getColor(R.color.glass_card),
+                color,
+            )
         }
     }
 
@@ -827,10 +889,12 @@ class MainActivity : Activity() {
                     val label = dynamicModelTag(agentManager.activeModelFileName())
                     val line = String.format(
                         Locale.US,
-                        "%s Speed · TTFT: %.0f ms · %.1f tok/s (%d tok, KV %d/%d)",
+                        "%s Speed · TTFT: %.0f ms (PP %.1f) · Decode: %.1f tok/s (%dt, %d tok, KV %d/%d)",
                         label,
                         metrics.ttftMs,
+                        metrics.ppTokPerSec,
                         metrics.tokPerSec,
+                        metrics.threads,
                         metrics.tokens,
                         metrics.prefixReused,
                         metrics.prefixReused + metrics.promptEval,
@@ -843,6 +907,7 @@ class MainActivity : Activity() {
                 }
             },
         )
+        agentManager.setThreads(llmThreads)
     }
 
     private fun dynamicModelTag(fileName: String?): String {
@@ -2224,6 +2289,7 @@ class MainActivity : Activity() {
         const val PREFS = "maddy_prefs"
         const val KEY_VOICE_REPLY = "voice_reply"
         const val KEY_WAKE_WORD = "wake_word"
+        const val KEY_LLM_THREADS = "llm_threads"
         const val UTTERANCE_ID = "maddy-reply"
 
         const val REQUEST_AUDIO = 101
