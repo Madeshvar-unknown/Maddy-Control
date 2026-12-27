@@ -43,6 +43,7 @@ class MaddyAgentManager(
         fun onStatusMessage(message: String)
         fun onDuplicatesFound(scan: NeedleRouter.DuplicateScan)
         fun onPdfMatchesFound(query: String, matches: List<NeedleRouter.PdfMatch>)
+        fun onHealthScanReady(report: DeviceHealthScanner.HealthReport)
         fun onToolActivity(label: String?)
         fun onMetricsUpdated(metrics: MaddyLlmEngine.Metrics)
     }
@@ -50,6 +51,7 @@ class MaddyAgentManager(
     private data class ParsedToolCall(val name: String, val args: JSONObject)
     private data class HistoryTurn(val user: String, val assistant: String)
 
+    private val appContext: Context = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "MaddyAgentWorker").apply { isDaemon = true }
@@ -124,6 +126,15 @@ class MaddyAgentManager(
     }
 
     fun isGenerating(): Boolean = busy.get()
+
+    /** Explicitly wakes the 1.2B model to explain a compact Phone Health JSON report. */
+    fun explainHealthReport(reportJson: String) {
+        val prompt =
+            "Explain this phone health report in 2-3 short plain-English actionable sentences. " +
+                "Name the biggest battery or RAM drain and one concrete step. Do not call tools.\n" +
+                reportJson
+        submitPrompt(prompt)
+    }
 
     /** Handles a user message or `wake_maddy_agent(prompt)` call. */
     fun submitPrompt(rawPrompt: String) {
@@ -349,6 +360,7 @@ class MaddyAgentManager(
             val query = call.args.optString("query").trim()
             if (query.isEmpty()) "Searching PDFs…" else "Searching PDFs for \"$query\"…"
         }
+        "scan_device_health" -> "Scanning phone health…"
         "read_pdf_text" -> "Reading PDF…"
         "open_pdf" -> "Opening PDF…"
         "set_alarm" -> "Setting alarm…"
@@ -402,6 +414,11 @@ class MaddyAgentManager(
                 .put("matches", paths)
                 .put("summary", result.report.message)
                 .toString()
+        }
+        "scan_device_health" -> {
+            val report = DeviceHealthScanner.scan(appContext)
+            main.post { listener.onHealthScanReady(report) }
+            report.json
         }
         "read_pdf_text" -> {
             val path = call.args.optString("path").trim()
@@ -534,15 +551,105 @@ class MaddyAgentManager(
     }
 
     private fun parseToolCall(output: String): ParsedToolCall? {
-        val match = TOOL_CALL_REGEX.find(output) ?: return null
-        val jsonText = match.groupValues.getOrNull(1)?.trim() ?: return null
-        val json = runCatching { JSONObject(jsonText) }.getOrNull() ?: return null
-        val name = json.optString("name").trim()
-        if (name !in ALLOWED_TOOLS) return null
-        val args = json.optJSONObject("args")
-            ?: json.optJSONObject("arguments")
-            ?: JSONObject()
-        return ParsedToolCall(name, args)
+        val jsonMatch = TOOL_CALL_REGEX.find(output)
+        if (jsonMatch != null) {
+            val jsonText = jsonMatch.groupValues.getOrNull(1)?.trim()
+            val json = jsonText?.let { runCatching { JSONObject(it) }.getOrNull() }
+            if (json != null) {
+                val name = json.optString("name").trim()
+                if (name in ALLOWED_TOOLS) {
+                    val args = json.optJSONObject("args")
+                        ?: json.optJSONObject("arguments")
+                        ?: JSONObject()
+                    return ParsedToolCall(name, args)
+                }
+            }
+        }
+
+        // LFM2.5 Pythonic syntax: <|tool_call_start|>[tool_name(key="value")]<|tool_call_end|>
+        val pythonicMatch = PYTHONIC_TOOL_CALL_REGEX.find(output) ?: return null
+        val body = pythonicMatch.groupValues.getOrNull(1)?.trim().orEmpty()
+        for (fn in PYTHONIC_FN_REGEX.findAll(body)) {
+            val name = fn.groupValues[1].trim()
+            if (name !in ALLOWED_TOOLS) continue
+            val args = parsePythonicArgs(fn.groupValues[2])
+            return ParsedToolCall(name, args)
+        }
+        return null
+    }
+
+    private fun parsePythonicArgs(text: String): JSONObject {
+        val args = JSONObject()
+        if (text.isBlank()) return args
+        var i = 0
+        while (i < text.length) {
+            while (i < text.length && (text[i] == ',' || text[i].isWhitespace())) i++
+            if (i >= text.length) break
+            val keyStart = i
+            while (i < text.length && (text[i].isLetterOrDigit() || text[i] == '_')) i++
+            if (i == keyStart) break
+            val key = text.substring(keyStart, i)
+            while (i < text.length && text[i].isWhitespace()) i++
+            if (i >= text.length || text[i] != '=') {
+                while (i < text.length && text[i] != ',') i++
+                continue
+            }
+            i++ // skip '='
+            while (i < text.length && text[i].isWhitespace()) i++
+            if (i >= text.length) {
+                args.put(key, "")
+                break
+            }
+            val c = text[i]
+            if (c == '"' || c == '\'') {
+                val quote = c
+                i++
+                val sb = StringBuilder()
+                while (i < text.length && text[i] != quote) {
+                    if (text[i] == '\\' && i + 1 < text.length) {
+                        i++
+                        sb.append(text[i])
+                    } else {
+                        sb.append(text[i])
+                    }
+                    i++
+                }
+                if (i < text.length) i++
+                args.put(key, sb.toString())
+            } else if (c == '[' || c == '{') {
+                val open = c
+                val close = if (c == '[') ']' else '}'
+                var depth = 0
+                val start = i
+                while (i < text.length) {
+                    if (text[i] == open) {
+                        depth++
+                    } else if (text[i] == close) {
+                        depth--
+                        if (depth == 0) {
+                            i++
+                            break
+                        }
+                    }
+                    i++
+                }
+                args.put(key, text.substring(start, i))
+            } else {
+                val start = i
+                while (i < text.length && text[i] != ',') i++
+                val raw = text.substring(start, i).trim()
+                when {
+                    raw.equals("true", ignoreCase = true) -> args.put(key, true)
+                    raw.equals("false", ignoreCase = true) -> args.put(key, false)
+                    raw.equals("null", ignoreCase = true) || raw.equals("none", ignoreCase = true) ->
+                        args.put(key, JSONObject.NULL)
+                    raw.toLongOrNull() != null -> args.put(key, raw.toLong())
+                    raw.toDoubleOrNull() != null -> args.put(key, raw.toDouble())
+                    else -> args.put(key, raw.trim('"', '\''))
+                }
+            }
+        }
+        return args
     }
 
     private fun buildChatPrompt(
@@ -625,6 +732,7 @@ class MaddyAgentManager(
             "find_duplicates",
             "organize_files",
             "search_pdfs",
+            "scan_device_health",
             "read_pdf_text",
             "open_pdf",
             "set_alarm",
@@ -638,6 +746,21 @@ class MaddyAgentManager(
         private val TOOL_CALL_REGEX = Regex(
             "<tool_call>\\s*(\\{[\\s\\S]*?\\})\\s*</tool_call>",
             setOf(RegexOption.IGNORE_CASE),
+        )
+
+        private val PYTHONIC_TOOL_CALL_REGEX = Regex(
+            "<\\|tool_call_start\\|>\\s*(.*?)\\s*(?:<\\|tool_call_end\\|>|$)",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+        )
+
+        private val PYTHONIC_TOOL_BLOCK_REGEX = Regex(
+            "<\\|tool_call_start\\|>[\\s\\S]*?(?:<\\|tool_call_end\\|>|$)",
+            setOf(RegexOption.IGNORE_CASE),
+        )
+
+        private val PYTHONIC_FN_REGEX = Regex(
+            "([A-Za-z_][A-Za-z0-9_]*)\\s*\\(([^()]*)\\)",
+            RegexOption.DOT_MATCHES_ALL,
         )
 
         private val THINK_BLOCK_REGEX = Regex(
@@ -666,6 +789,10 @@ class MaddyAgentManager(
             clean = TOOL_CALL_REGEX.replace(clean, "")
             val openTool = clean.indexOf("<tool_call>", ignoreCase = true)
             if (openTool >= 0) clean = clean.substring(0, openTool)
+            clean = PYTHONIC_TOOL_BLOCK_REGEX.replace(clean, "")
+            val openPythonic = clean.indexOf("<|tool_call_start|>", ignoreCase = true)
+            if (openPythonic >= 0) clean = clean.substring(0, openPythonic)
+            clean = clean.replace("<|tool_call_end|>", "", ignoreCase = true)
             clean = STOP_TOKEN_REGEX.replace(clean, "")
             return clean.trim()
         }
@@ -676,6 +803,7 @@ class MaddyAgentManager(
                 "To run a tool, emit ONLY: <tool_call>{\"name\":\"...\",\"args\":{...}}</tool_call>\n" +
                 "Tools: find_duplicates(folder=\"Downloads\"), organize_files(folder=\"Downloads\"), " +
                 "search_pdfs(query), read_pdf_text(path), open_pdf(path), " +
+                "scan_device_health(), " +
                 "set_alarm(hour,minute,label), add_reminder(title,delay_minutes,time_hhmm), list_reminders(), " +
                 "save_note(title,body), search_notes(query), list_notes(limit).\n" +
                 "When given tool JSON, summarize it clearly; for SCANNED_OR_EMPTY_PDF say it has no extractable text."

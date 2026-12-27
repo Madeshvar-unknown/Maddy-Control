@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -33,6 +34,7 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -152,6 +154,8 @@ class MainActivity : Activity() {
         val duplicateScan: NeedleRouter.DuplicateScan? = null,
         val pdfQuery: String? = null,
         val pdfMatches: List<NeedleRouter.PdfMatch> = emptyList(),
+        val healthReport: DeviceHealthScanner.HealthReport? = null,
+        val explainHealth: Boolean = false,
         val deferWakeFinish: Boolean = false,
     )
 
@@ -881,6 +885,10 @@ class MainActivity : Activity() {
                     addPdfMatchCard(query, matches)
                 }
 
+                override fun onHealthScanReady(report: DeviceHealthScanner.HealthReport) {
+                    addPhoneHealthCard(report)
+                }
+
                 override fun onToolActivity(label: String?) {
                     updateToolBadge(label)
                 }
@@ -1165,6 +1173,275 @@ class MainActivity : Activity() {
 
         chatContainer.addView(card)
         scrollChatToBottom()
+    }
+
+    private fun addPhoneHealthCard(report: DeviceHealthScanner.HealthReport) {
+        if (!::chatContainer.isInitialized) return
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = glassBackground(
+                18,
+                getColor(R.color.glass_card_bright),
+                getColor(R.color.glass_card),
+                getColor(R.color.glass_border),
+            )
+            elevation = dp(2).toFloat()
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(6)
+                bottomMargin = dp(6)
+            }
+        }
+
+        card.addView(TextView(this).apply {
+            text = "Phone Health · Standard Mode"
+            setTextColor(getColor(R.color.text_primary))
+            textSize = 15f
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        card.addView(TextView(this).apply {
+            text = "Live snapshot · No Accessibility · No Shizuku"
+            setTextColor(getColor(R.color.text_secondary))
+            textSize = 10.5f
+            setPadding(0, dp(2), 0, dp(8))
+        })
+
+        // RAM section
+        val ram = report.ram
+        val ramColor = if (ram.lowMemory || ram.usedPct >= 85) {
+            getColor(R.color.danger)
+        } else {
+            getColor(R.color.accent)
+        }
+        val ramHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        ramHeader.addView(
+            TextView(this).apply {
+                text = String.format(
+                    Locale.US,
+                    "RAM  %.1f / %.1f GB (%d%%)",
+                    ram.usedMb / 1024.0,
+                    ram.totalMb / 1024.0,
+                    ram.usedPct,
+                )
+                setTextColor(getColor(R.color.text_primary))
+                textSize = 13f
+                setTypeface(typeface, Typeface.BOLD)
+            },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        if (ram.lowMemory) {
+            ramHeader.addView(TextView(this).apply {
+                text = "LOW MEMORY"
+                textSize = 9.5f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(getColor(R.color.danger))
+                setPadding(dp(6), dp(2), dp(6), dp(2))
+                background = glassBackground(
+                    10,
+                    getColor(R.color.glass_card_bright),
+                    getColor(R.color.glass_card),
+                    getColor(R.color.danger),
+                )
+            })
+        }
+        card.addView(ramHeader)
+        card.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = ram.usedPct
+            progressTintList = ColorStateList.valueOf(ramColor)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(8),
+            ).apply { topMargin = dp(4) }
+        })
+        card.addView(TextView(this).apply {
+            text = "Available ${formatHealthMb(ram.availMb)} · low-memory threshold ${formatHealthMb(ram.thresholdMb)}"
+            setTextColor(getColor(R.color.text_secondary))
+            textSize = 11f
+            setPadding(0, dp(3), 0, 0)
+        })
+
+        // Battery section
+        card.addView(TextView(this).apply {
+            text = "Battery"
+            setTextColor(getColor(R.color.text_primary))
+            textSize = 13f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, dp(10), 0, dp(2))
+        })
+        val battery = report.battery
+        val batteryParts = mutableListOf<String>()
+        batteryParts += "${battery.percent}%"
+        battery.temperatureC?.let {
+            batteryParts += String.format(Locale.US, "%.1f°C", it)
+        }
+        val current = battery.currentNowMa ?: battery.currentAvgMa
+        if (current != null) {
+            val direction = when {
+                current > 0f -> "charging"
+                current < 0f -> "discharging"
+                battery.statusLabel == "charging" -> "charging"
+                battery.statusLabel == "full" -> "full"
+                else -> "idle"
+            }
+            val averageTag = if (battery.currentNowMa != null) "" else "avg "
+            batteryParts += String.format(
+                Locale.US,
+                "%.0f mA %s%s",
+                kotlin.math.abs(current),
+                averageTag,
+                direction,
+            )
+        }
+        battery.voltageMv?.let {
+            batteryParts += String.format(Locale.US, "%.2f V", it / 1000.0)
+        }
+        batteryParts += battery.healthLabel.replace('_', ' ')
+        battery.cycleCount?.let { batteryParts += "$it cycles" }
+        card.addView(TextView(this).apply {
+            text = batteryParts.joinToString(" · ")
+            setTextColor(
+                if ((battery.temperatureC ?: 0f) >= 40f) getColor(R.color.danger) else getColor(R.color.text_primary),
+            )
+            textSize = 12.5f
+        })
+        if (battery.currentNowMa != null && battery.currentAvgMa != null) {
+            card.addView(TextView(this).apply {
+                text = String.format(
+                    Locale.US,
+                    "Avg current %.0f mA · status %s",
+                    battery.currentAvgMa,
+                    battery.statusLabel.replace('_', ' '),
+                )
+                setTextColor(getColor(R.color.text_secondary))
+                textSize = 11f
+                setPadding(0, dp(2), 0, 0)
+            })
+        }
+
+        // Top active apps section
+        card.addView(TextView(this).apply {
+            text = "Top Active Apps · last 24h"
+            setTextColor(getColor(R.color.text_primary))
+            textSize = 13f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, dp(10), 0, dp(2))
+        })
+        if (!report.hasUsageAccess) {
+            card.addView(TextView(this).apply {
+                text = "Usage Access not granted — RAM and battery still work. Grant it to see top active apps and cache sizes."
+                setTextColor(getColor(R.color.text_secondary))
+                textSize = 11.5f
+                setPadding(0, 0, 0, dp(6))
+            })
+            val grantButton = pillButton("Grant Usage Access", getColor(R.color.accent)).apply {
+                gravity = Gravity.CENTER
+                setOnClickListener {
+                    if (!DeviceHealthScanner.openUsageAccessSettings(this@MainActivity)) {
+                        log("Could not open Usage Access settings.")
+                    }
+                }
+            }
+            card.addView(
+                grantButton,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = dp(4) },
+            )
+        } else if (report.topApps.isEmpty()) {
+            card.addView(TextView(this).apply {
+                text = "No foreground app usage recorded in the last 24 hours."
+                setTextColor(getColor(R.color.text_secondary))
+                textSize = 11.5f
+            })
+        } else {
+            for (app in report.topApps) {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(4), 0, dp(4))
+                }
+                val column = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                }
+                column.addView(TextView(this).apply {
+                    text = app.label
+                    setTextColor(getColor(R.color.text_primary))
+                    textSize = 12.5f
+                    setTypeface(typeface, Typeface.BOLD)
+                })
+                val cacheText = app.cacheMb?.let {
+                    String.format(Locale.US, "%.1f MB", it)
+                } ?: "n/a"
+                val dataText = app.dataMb?.let {
+                    String.format(Locale.US, "%.1f MB", it)
+                } ?: "n/a"
+                column.addView(TextView(this).apply {
+                    text = "${formatForeground(app.foregroundSeconds)} foreground · cache $cacheText · data $dataText"
+                    setTextColor(getColor(R.color.text_secondary))
+                    textSize = 11f
+                })
+                row.addView(
+                    column,
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                )
+                val infoButton = pillButton("App Info", getColor(R.color.text_primary)).apply {
+                    setOnClickListener {
+                        if (!DeviceHealthScanner.openAppSettings(this@MainActivity, app.packageName)) {
+                            log("Could not open App Info for ${app.packageName}.")
+                        }
+                    }
+                }
+                row.addView(infoButton)
+                card.addView(row)
+            }
+        }
+
+        card.addView(TextView(this).apply {
+            text = DeviceHealthScanner.LIMITS_NOTE
+            setTextColor(getColor(R.color.text_secondary))
+            textSize = 10.5f
+            setPadding(0, dp(8), 0, dp(8))
+        })
+
+        val explainButton = pillButton("Explain with Maddy", getColor(R.color.accent)).apply {
+            setOnClickListener {
+                selectTab(chat = true)
+                addBubble(LABEL_YOU, "Explain my phone health")
+                agentManager.explainHealthReport(report.json)
+            }
+        }
+        val actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        actionRow.addView(explainButton)
+        card.addView(actionRow)
+
+        chatContainer.addView(card)
+        scrollChatToBottom()
+    }
+
+    private fun formatHealthMb(mb: Long): String =
+        if (mb >= 1024L) {
+            String.format(Locale.US, "%.1f GB", mb / 1024.0)
+        } else {
+            "$mb MB"
+        }
+
+    private fun formatForeground(seconds: Long): String {
+        val totalMinutes = seconds / 60L
+        val hours = totalMinutes / 60L
+        val minutes = totalMinutes % 60L
+        return if (hours > 0L) "${hours}h ${minutes}m" else "${minutes}m"
     }
 
     private fun addPdfMatchCard(query: String, matches: List<NeedleRouter.PdfMatch>) {
@@ -1816,6 +2093,15 @@ class MainActivity : Activity() {
         inputView.setText("")
         addBubble(LABEL_YOU, text)
 
+        // Phone health / battery / RAM phrases run the deterministic pre-router
+        // first even on the chat tab so the card renders at ~50 MB RAM without
+        // waking the 1.2B model (unless the user explicitly asked "explain").
+        val healthPreRoute = NeedleRouter.matchDeviceHealthPreRoute(text)
+        if (healthPreRoute != null) {
+            worker.execute { main.post { handleRouteResult(healthPreRoute) } }
+            return
+        }
+
         if (onChatTab) {
             agentManager.submitPrompt(text)
             return
@@ -2070,6 +2356,18 @@ class MainActivity : Activity() {
                 val result = actions.listNotes(limit)
                 Outcome(log = "${result.log} [$scoreText]", message = result.message)
             }
+            "scan_device_health" -> {
+                val report = DeviceHealthScanner.scan(this)
+                val explain = call.arguments.optBoolean("explain", false)
+                Outcome(
+                    log = "scan_device_health [$scoreText] -> ${report.ram.usedPct}% RAM, " +
+                        "${report.battery.percent}% battery, ${report.topApps.size} top app(s)",
+                    message = null,
+                    healthReport = report,
+                    explainHealth = explain,
+                    deferWakeFinish = explain,
+                )
+            }
             "wake_maddy_agent" -> {
                 val prompt = call.arguments.optString("prompt").trim()
                 main.post {
@@ -2104,6 +2402,15 @@ class MainActivity : Activity() {
         }
         if (outcome.pdfMatches.isNotEmpty()) {
             addPdfMatchCard(outcome.pdfQuery.orEmpty(), outcome.pdfMatches)
+        }
+        val healthReport = outcome.healthReport
+        if (healthReport != null) {
+            addPhoneHealthCard(healthReport)
+            if (outcome.explainHealth) {
+                selectTab(chat = true)
+                addBubble(LABEL_YOU, "Explain my phone health")
+                agentManager.explainHealthReport(healthReport.json)
+            }
         }
         if (wakeSessionActive && !outcome.deferWakeFinish) {
             if (voiceReplyOn && spoke) {

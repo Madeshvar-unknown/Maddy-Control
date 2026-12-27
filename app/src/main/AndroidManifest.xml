@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.CAMERA" />
@@ -24,6 +25,13 @@
 
     <!-- Needed to launch arbitrary installed apps by package name. Sideload only. -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+
+    <!-- Step 4: Phone Health & Drain Scanner (Standard Mode, no Accessibility/Shizuku).
+         Usage Access lets UsageStatsManager report 24h foreground usage per app;
+         QUERY_ALL_PACKAGES above resolves their readable labels. -->
+    <uses-permission
+        android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions" />
 
     <!-- Phase 2 Part 2: file organizer, duplicate finder and PDF search. -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />

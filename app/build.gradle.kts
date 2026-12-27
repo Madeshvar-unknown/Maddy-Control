@@ -4,7 +4,7 @@ plugins {
 
 android {
     namespace = "com.maddy.control"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.maddy.control"

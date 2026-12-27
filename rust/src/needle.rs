@@ -20,6 +20,7 @@ pub const ALLOWED_TOOLS: &[&str] = &[
     "open_settings",
     "find_duplicates",
     "search_pdfs",
+    "scan_device_health",
     "set_alarm",
     "add_reminder",
     "save_note",
@@ -33,12 +34,13 @@ pub const ALLOWED_SETTINGS_SECTIONS: &[&str] = &["developer", "usb_debugging"];
 const SYSTEM_PROMPT: &str = "You are MaddyControl's fast on-device device-reflex router on Android. \
 Pick the single best matching device tool for the user's command. \
 Use set_alarm for alarms, add_reminder for reminders, save_note/search_notes for notes, \
-find_duplicates for duplicate scans, and search_pdfs to find, locate, pull up, or share PDFs/certificates. \
+find_duplicates for duplicate scans, search_pdfs to find, locate, pull up, or share PDFs/certificates, \
+and scan_device_health for phone health, battery drain, RAM, temperature, or active app questions. \
 Use wake_maddy_agent only for organizing files, summarizing/reading PDF contents, research, or general chat. \
 Keep argument values faithful to what the user said.";
 
 #[cfg(target_os = "android")]
-const TOOL_INDEX_FILENAME: &str = "needle3_tools_v1.idx";
+const TOOL_INDEX_FILENAME: &str = "needle3_tools_v2.idx";
 #[cfg(target_os = "android")]
 const MAX_NEW_TOKENS: i32 = 256;
 #[cfg(target_os = "android")]
@@ -148,6 +150,16 @@ pub fn tool_schemas_json() -> &'static str {
         }
       },
       "required": ["query"]
+    }
+  },
+  {
+    "name": "scan_device_health",
+    "description": "Scan phone health: RAM, battery drain, temperature, voltage, and top active apps in the last 24 hours.",
+    "triggers": ["(?i)\\b(scan (my )?phone|phone health|phone status|check (my )?(phone|battery|ram)|battery drain|what('s| is) draining (my )?battery|why is my phone hot)\\b"],
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "required": []
     }
   },
   {
@@ -869,7 +881,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_schema_declares_eleven_tools_and_constraints() {
+    fn tool_schema_declares_twelve_tools_and_constraints() {
         let parsed: Value = serde_json::from_str(tool_schemas_json()).expect("valid tool JSON");
         let tools = parsed.as_array().expect("tool list");
         let names: Vec<&str> = tools
@@ -877,9 +889,10 @@ mod tests {
             .filter_map(|t| t.get("name").and_then(Value::as_str))
             .collect();
         assert_eq!(names, ALLOWED_TOOLS);
-        assert_eq!(names.len(), 11);
+        assert_eq!(names.len(), 12);
         assert!(names.contains(&"find_duplicates"));
         assert!(names.contains(&"search_pdfs"));
+        assert!(names.contains(&"scan_device_health"));
         assert!(names.contains(&"set_alarm"));
         assert!(names.contains(&"add_reminder"));
         assert!(names.contains(&"save_note"));

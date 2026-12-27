@@ -81,6 +81,11 @@ object NeedleRouter {
         "^(?:hey\\s+maddy[,\\s]+)?(?:my\\s+)?note\\s+about\\s+(.+)$",
         RegexOption.IGNORE_CASE,
     )
+    private val DEVICE_HEALTH_REGEX = Regex(
+        "\\b(?:scan\\s+(?:my\\s+)?phone|phone\\s+health|phone\\s+status|check\\s+(?:my\\s+)?(?:phone(?:\\s+(?:health|status|battery|ram))?|battery|ram)|battery\\s+drain|what(?:\\s+is|'s)\\s+draining\\s+(?:my\\s+)?battery|why\\s+is\\s+my\\s+phone\\s+hot)\\b",
+        RegexOption.IGNORE_CASE,
+    )
+    private val EXPLAIN_REGEX = Regex("\\bexplain\\b", RegexOption.IGNORE_CASE)
 
     enum class GateDecision {
         EXECUTE,
@@ -493,6 +498,7 @@ object NeedleRouter {
         val text = command.trim()
         if (text.isEmpty()) return null
 
+        matchDeviceHealthPreRoute(text)?.let { return it }
         matchAlarmPreRoute(text)?.let { return it }
         matchReminderPreRoute(text)?.let { return it }
         matchNotePreRoute(text)?.let { return it }
@@ -510,6 +516,25 @@ object NeedleRouter {
             reasoning = reason,
             rawJson = "",
         )
+
+    /**
+     * Fast deterministic pre-router for phone health / battery / RAM / drain questions.
+     * Runs before `Needle 3` and before the 1.2B model so the Phone Health Card renders
+     * instantly at ~50 MB RAM. The 1.2B model is only woken when the user says "explain".
+     */
+    fun matchDeviceHealthPreRoute(command: String): RouteResult? {
+        val text = command.trim()
+        if (text.isEmpty()) return null
+        if (!DEVICE_HEALTH_REGEX.containsMatchIn(text)) return null
+        val explain = EXPLAIN_REGEX.containsMatchIn(text)
+        val args = JSONObject().put("explain", explain)
+        val reason = if (explain) {
+            "Deterministic phone health pre-router (explain)"
+        } else {
+            "Deterministic phone health pre-router"
+        }
+        return fastRouteResult("scan_device_health", args, reason)
+    }
 
     private fun matchAlarmPreRoute(text: String): RouteResult? {
         if (!ALARM_TRIGGER_REGEX.containsMatchIn(text)) return null
