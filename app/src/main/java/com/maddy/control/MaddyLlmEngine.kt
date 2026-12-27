@@ -70,6 +70,8 @@ object MaddyLlmEngine {
 
     fun loadedModelPath(): String? = currentModelPath
 
+    fun loadedModelName(): String? = currentModelPath?.let { File(it).name }
+
     /**
      * Loads a `.gguf` model via `mmap`. Safe to call off the UI thread.
      * Returns `true` when loaded and ready for generation.

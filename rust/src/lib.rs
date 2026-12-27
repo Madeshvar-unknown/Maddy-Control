@@ -6,6 +6,7 @@
 
 pub mod file_tools;
 pub mod needle;
+pub mod notes;
 pub mod pdf;
 
 use jni::objects::{JObject, JString};
@@ -177,4 +178,45 @@ pub extern "system" fn Java_com_maddy_control_NeedleRouter_nativeUpsertPdfOcrTex
     let path = read_jstring(&mut env, &path);
     let ocr_text = read_jstring(&mut env, &ocr_text);
     to_jstring(&env, &pdf::upsert_pdf_ocr_text_json(&db_path, &path, &ocr_text))
+}
+
+/// `NeedleRouter.nativeSaveNote(dbPath: String, title: String, body: String): String`
+#[no_mangle]
+pub extern "system" fn Java_com_maddy_control_NeedleRouter_nativeSaveNote(
+    mut env: JNIEnv<'_>,
+    _router: JObject<'_>,
+    db_path: JString<'_>,
+    title: JString<'_>,
+    body: JString<'_>,
+) -> jstring {
+    let db_path = read_jstring(&mut env, &db_path);
+    let title = read_jstring(&mut env, &title);
+    let body = read_jstring(&mut env, &body);
+    to_jstring(&env, &notes::save_note_json(&db_path, &title, &body))
+}
+
+/// `NeedleRouter.nativeSearchNotes(dbPath: String, query: String): String`
+#[no_mangle]
+pub extern "system" fn Java_com_maddy_control_NeedleRouter_nativeSearchNotes(
+    mut env: JNIEnv<'_>,
+    _router: JObject<'_>,
+    db_path: JString<'_>,
+    query: JString<'_>,
+) -> jstring {
+    let db_path = read_jstring(&mut env, &db_path);
+    let query = read_jstring(&mut env, &query);
+    to_jstring(&env, &notes::search_notes_json(&db_path, &query, 10))
+}
+
+/// `NeedleRouter.nativeListNotes(dbPath: String, limit: Int): String`
+#[no_mangle]
+pub extern "system" fn Java_com_maddy_control_NeedleRouter_nativeListNotes(
+    mut env: JNIEnv<'_>,
+    _router: JObject<'_>,
+    db_path: JString<'_>,
+    limit: jni::sys::jint,
+) -> jstring {
+    let db_path = read_jstring(&mut env, &db_path);
+    let cap = if limit > 0 { limit as usize } else { 10 };
+    to_jstring(&env, &notes::list_notes_json(&db_path, cap))
 }

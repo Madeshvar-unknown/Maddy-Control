@@ -15,8 +15,12 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.VIBRATE" />
-    <!-- Android 13+: runtime permission for the wake-word status notification. -->
+    <!-- Android 13+: runtime permission for the wake-word and reminder notifications. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- Step 3: offline alarms and exact reminders. -->
+    <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
 
     <!-- Needed to launch arbitrary installed apps by package name. Sideload only. -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
@@ -54,6 +58,9 @@
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="content" android:mimeType="application/pdf" />
         </intent>
+        <intent>
+            <action android:name="android.intent.action.SET_ALARM" />
+        </intent>
     </queries>
 
     <application
@@ -74,6 +81,10 @@
         <service
             android:name=".WakeWordService"
             android:foregroundServiceType="microphone"
+            android:exported="false" />
+
+        <receiver
+            android:name=".ReminderReceiver"
             android:exported="false" />
 
         <provider

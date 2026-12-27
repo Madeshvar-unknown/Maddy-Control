@@ -12,7 +12,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Lazy-loaded lifecycle manager for the Tier 2 in-process 2B GGUF agent.
+ * Lazy-loaded lifecycle manager for the Tier 2 in-process 1B GGUF agent.
  *
  * - Never loads the model at startup or while [WakeWordService] is idle.
  * - Loads only on `wake_maddy_agent(prompt)` or when the user sends a message
@@ -20,7 +20,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * - Automatically calls [MaddyLlmEngine.unload] after [IDLE_UNLOAD_MS] (3 min)
  *   of inactivity so idle RAM stays near ~50 MB.
  * - Parses `<tool_call>{"name": "...", "args": {...}}</tool_call>` blocks and
- *   wires them to the existing Rust blake3/organizer/FTS5 PDF tools.
+ *   wires them to the existing Rust blake3/organizer/FTS5 PDF, Notes, Alarm & Reminder tools.
  */
 class MaddyAgentManager(
     context: Context,
@@ -29,10 +29,10 @@ class MaddyAgentManager(
 ) {
 
     enum class AgentState(val badge: String) {
-        IDLE("IDLE (~50MB)"),
-        LOADING("LOADING 2B..."),
-        LOADED("2B LOADED"),
-        NO_MODEL("2B NO GGUF"),
+        IDLE("1B Agent · IDLE (~50MB)"),
+        LOADING("LOADING 1B…"),
+        LOADED("1B LOADED"),
+        NO_MODEL("1B NO GGUF"),
     }
 
     interface Listener {
@@ -60,15 +60,19 @@ class MaddyAgentManager(
 
     @Volatile private var state: AgentState = AgentState.IDLE
     @Volatile private var backgrounded = false
+    @Volatile private var activeModelName: String? = null
 
     private val idleUnloadRunnable = Runnable {
         if (!busy.get() && MaddyLlmEngine.isLoaded()) {
-            Log.i(TAG, "Idle timeout reached (3 min); unloading 2B GGUF model.")
+            Log.i(TAG, "Idle timeout reached (3 min); unloading GGUF model.")
             worker.execute { unloadInternal("Unloaded after 3 min inactivity.") }
         }
     }
 
     fun currentState(): AgentState = state
+
+    fun activeModelFileName(): String? =
+        MaddyLlmEngine.loadedModelName() ?: activeModelName ?: findGgufModel()?.name
 
     /** Returns the first `.gguf` file in [MODELS_DIR], or `null` if none is placed yet. */
     fun findGgufModel(): File? {
@@ -84,13 +88,17 @@ class MaddyAgentManager(
     /** Called when the user switches to the Maddy Chat tab (checks availability without eagerly loading). */
     fun onChatTabOpened() {
         if (MaddyLlmEngine.isLoaded()) {
-            publishState(AgentState.LOADED, File(MaddyLlmEngine.loadedModelPath().orEmpty()).name)
+            val name = MaddyLlmEngine.loadedModelName().orEmpty()
+            activeModelName = name.ifBlank { activeModelName }
+            publishState(AgentState.LOADED, name)
             return
         }
         val model = findGgufModel()
         if (model == null) {
+            activeModelName = null
             publishState(AgentState.NO_MODEL, "No .gguf found in $MODELS_DIR")
         } else {
+            activeModelName = model.name
             publishState(AgentState.IDLE, "Ready to load ${model.name}")
         }
     }
@@ -144,11 +152,11 @@ class MaddyAgentManager(
         }
     }
 
-    /** Immediately stops generation and frees the 2B model memory. */
+    /** Immediately stops generation and frees the GGUF model memory. */
     fun unload() {
         cancelIdleUnload()
         MaddyLlmEngine.stop()
-        worker.execute { unloadInternal("2B model unloaded.") }
+        worker.execute { unloadInternal("Model unloaded.") }
     }
 
     fun destroy() {
@@ -269,13 +277,15 @@ class MaddyAgentManager(
 
     private fun ensureModelLoaded(): Boolean {
         if (MaddyLlmEngine.isLoaded()) {
-            publishState(AgentState.LOADED, File(MaddyLlmEngine.loadedModelPath().orEmpty()).name)
+            val name = MaddyLlmEngine.loadedModelName().orEmpty()
+            activeModelName = name.ifBlank { activeModelName }
+            publishState(AgentState.LOADED, name)
             return true
         }
         if (!MaddyLlmEngine.isNativeAvailable()) {
             val reason = MaddyLlmEngine.unavailableReason() ?: "libmaddy_llama.so not loaded"
             publishState(AgentState.NO_MODEL, reason)
-            main.post { listener.onStatusMessage("2B runtime unavailable: $reason") }
+            main.post { listener.onStatusMessage("1B runtime unavailable: $reason") }
             return false
         }
         if (!actions.hasStorageAccess()) {
@@ -289,15 +299,17 @@ class MaddyAgentManager(
         }
         val modelFile = findGgufModel()
         if (modelFile == null) {
+            activeModelName = null
             publishState(AgentState.NO_MODEL, "No .gguf in $MODELS_DIR")
             main.post {
                 listener.onStatusMessage(
-                    "No .gguf model found. Place a model (e.g. Qwen3-1.7B-Q4_K_M.gguf) in $MODELS_DIR.",
+                    "No .gguf model found. Place a model (e.g. LFM2-1.2B-Q4_K_M.gguf or Llama-3.2-1B-Q4_K_M.gguf) in $MODELS_DIR.",
                 )
             }
             return false
         }
 
+        activeModelName = modelFile.name
         publishState(AgentState.LOADING, modelFile.name)
         val ok = MaddyLlmEngine.loadModel(
             modelPath = modelFile.absolutePath,
@@ -328,6 +340,12 @@ class MaddyAgentManager(
         }
         "read_pdf_text" -> "Reading PDF…"
         "open_pdf" -> "Opening PDF…"
+        "set_alarm" -> "Setting alarm…"
+        "add_reminder" -> "Saving reminder…"
+        "list_reminders" -> "Loading reminders…"
+        "save_note" -> "Saving note…"
+        "search_notes" -> "Searching notes…"
+        "list_notes" -> "Loading notes…"
         else -> "Running ${call.name}…"
     }
 
@@ -401,6 +419,68 @@ class MaddyAgentManager(
                 .put("summary", report.message)
                 .toString()
         }
+        "set_alarm" -> {
+            val hour = call.args.optInt("hour", -1)
+            val minute = call.args.optInt("minute", 0)
+            val label = call.args.optString("label", "")
+            val report = actions.setAlarm(hour, minute, label)
+            JSONObject()
+                .put("tool", "set_alarm")
+                .put("ok", report.ok)
+                .put("summary", report.message)
+                .toString()
+        }
+        "add_reminder" -> {
+            val title = call.args.optString("title", "Reminder")
+            val delay = if (call.args.has("delay_minutes") && !call.args.isNull("delay_minutes")) {
+                call.args.optInt("delay_minutes").takeIf { it > 0 }
+            } else {
+                null
+            }
+            val hhmm = call.args.optString("time_hhmm").takeIf { it.isNotBlank() }
+            val report = actions.addReminder(title, delay, hhmm)
+            JSONObject()
+                .put("tool", "add_reminder")
+                .put("ok", report.ok)
+                .put("summary", report.message)
+                .toString()
+        }
+        "list_reminders" -> {
+            val report = actions.listReminders()
+            JSONObject()
+                .put("tool", "list_reminders")
+                .put("ok", report.ok)
+                .put("summary", report.message)
+                .toString()
+        }
+        "save_note" -> {
+            val title = call.args.optString("title", "")
+            val body = call.args.optString("body", "")
+            val report = actions.saveNote(title, body)
+            JSONObject()
+                .put("tool", "save_note")
+                .put("ok", report.ok)
+                .put("summary", report.message)
+                .toString()
+        }
+        "search_notes" -> {
+            val query = call.args.optString("query", "")
+            val report = actions.searchNotes(query)
+            JSONObject()
+                .put("tool", "search_notes")
+                .put("ok", report.ok)
+                .put("summary", report.message)
+                .toString()
+        }
+        "list_notes" -> {
+            val limit = call.args.optInt("limit", 10)
+            val report = actions.listNotes(limit)
+            JSONObject()
+                .put("tool", "list_notes")
+                .put("ok", report.ok)
+                .put("summary", report.message)
+                .toString()
+        }
         else -> JSONObject()
             .put("tool", call.name)
             .put("ok", false)
@@ -457,29 +537,35 @@ class MaddyAgentManager(
     private fun buildChatPrompt(
         userPrompt: String,
         toolResult: String?,
-    ): String = buildString {
-        append("<|im_start|>system\n")
-        append(SYSTEM_PROMPT)
-        append("<|im_end|>\n")
-        val snapshot = synchronized(history) { history.toList() }
-        for (turn in snapshot) {
+    ): String {
+        val thinkingModel = isThinkingModel(activeModelName)
+        return buildString {
+            append("<|im_start|>system\n")
+            append(SYSTEM_PROMPT)
+            append("<|im_end|>\n")
+            val snapshot = synchronized(history) { history.toList() }
+            for (turn in snapshot) {
+                append("<|im_start|>user\n")
+                append(turn.user)
+                append("<|im_end|>\n")
+                append("<|im_start|>assistant\n")
+                if (thinkingModel) append("<think>\n\n</think>\n\n")
+                append(turn.assistant)
+                append("<|im_end|>\n")
+            }
             append("<|im_start|>user\n")
-            append(turn.user)
+            append(userPrompt)
             append("<|im_end|>\n")
-            append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
-            append(turn.assistant)
-            append("<|im_end|>\n")
+            if (toolResult != null) {
+                append("<|im_start|>tool\n")
+                append(toolResult)
+                append("<|im_end|>\n")
+            }
+            // Only prefill empty <think> on thinking models (e.g. Qwen3); non-thinking
+            // 1B models like LFM2-1.2B and Llama-3.2-1B start cleanly without stray tags.
+            append("<|im_start|>assistant\n")
+            if (thinkingModel) append("<think>\n\n</think>\n\n")
         }
-        append("<|im_start|>user\n")
-        append(userPrompt)
-        append("<|im_end|>\n")
-        if (toolResult != null) {
-            append("<|im_start|>tool\n")
-            append(toolResult)
-            append("<|im_end|>\n")
-        }
-        // Empty <think> prefill skips Qwen3 reasoning tokens so replies start immediately.
-        append("<|im_start|>assistant\n<think>\n\n</think>\n\n")
     }
 
     private fun scheduleIdleUnload() {
@@ -530,6 +616,12 @@ class MaddyAgentManager(
             "search_pdfs",
             "read_pdf_text",
             "open_pdf",
+            "set_alarm",
+            "add_reminder",
+            "list_reminders",
+            "save_note",
+            "search_notes",
+            "list_notes",
         )
 
         private val TOOL_CALL_REGEX = Regex(
@@ -544,11 +636,22 @@ class MaddyAgentManager(
 
         private val STOP_TOKEN_REGEX = Regex("<\\|(?:im_end|endoftext)\\|>|</s>")
 
+        /** Only known reasoning/thinking checkpoints get the empty `<think>` prefill. */
+        fun isThinkingModel(modelFileName: String?): Boolean {
+            val lower = modelFileName?.lowercase(Locale.US) ?: return false
+            return lower.contains("qwen3") ||
+                lower.contains("deepseek-r1") ||
+                lower.contains("-r1") ||
+                lower.contains("think") ||
+                lower.contains("reasoning")
+        }
+
         /** Strips `<think>...</think>`, `<tool_call>...</tool_call>`, and stop markers. */
         fun sanitizeOutput(text: String): String {
             var clean = THINK_BLOCK_REGEX.replace(text, "")
             val openThink = clean.indexOf("<think>", ignoreCase = true)
             if (openThink >= 0) clean = clean.substring(0, openThink)
+            clean = clean.replace("</think>", "", ignoreCase = true)
             clean = TOOL_CALL_REGEX.replace(clean, "")
             val openTool = clean.indexOf("<tool_call>", ignoreCase = true)
             if (openTool >= 0) clean = clean.substring(0, openTool)
@@ -556,12 +659,14 @@ class MaddyAgentManager(
             return clean.trim()
         }
 
-        // Ultra-short (~95 tokens) so initial prompt eval finishes under 1 s on Cortex-A720.
+        // Ultra-short so initial prompt eval finishes under 1 s on Cortex-A720.
         private const val SYSTEM_PROMPT =
             "You are Maddy, a fast offline Android assistant. Reply concisely. " +
                 "To run a tool, emit ONLY: <tool_call>{\"name\":\"...\",\"args\":{...}}</tool_call>\n" +
                 "Tools: find_duplicates(folder=\"Downloads\"), organize_files(folder=\"Downloads\"), " +
-                "search_pdfs(query), read_pdf_text(path), open_pdf(path).\n" +
+                "search_pdfs(query), read_pdf_text(path), open_pdf(path), " +
+                "set_alarm(hour,minute,label), add_reminder(title,delay_minutes,time_hhmm), list_reminders(), " +
+                "save_note(title,body), search_notes(query), list_notes(limit).\n" +
                 "When given tool JSON, summarize it clearly; for SCANNED_OR_EMPTY_PDF say it has no extractable text."
     }
 }

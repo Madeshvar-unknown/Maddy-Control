@@ -45,6 +45,43 @@ object NeedleRouter {
         "file", "files", "copy", "of", "for",
     )
 
+    private val LIST_REMINDERS_REGEX = Regex(
+        "\\b(?:my|show|list|view|get|what\\s+are\\s+my|upcoming)\\s+(?:my\\s+)?reminders?\\b|^reminders?$",
+        RegexOption.IGNORE_CASE,
+    )
+    private val ALARM_TRIGGER_REGEX = Regex(
+        "\\b(?:set|create|add|schedule)?\\s*(?:an?\\s+)?alarm\\b|\\bwake\\s+me\\s+up\\b",
+        RegexOption.IGNORE_CASE,
+    )
+    private val REMINDER_TRIGGER_REGEX = Regex(
+        "\\bremind(?:\\s+me)?\\b|\\bset\\s+(?:a\\s+)?reminder\\b|\\badd\\s+(?:a\\s+)?reminder\\b",
+        RegexOption.IGNORE_CASE,
+    )
+    private val TIME_TOKEN_REGEX = Regex(
+        "\\b(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm|a\\.m\\.|p\\.m\\.)?\\b",
+        RegexOption.IGNORE_CASE,
+    )
+    private val DELAY_REGEX = Regex(
+        "\\bin\\s+(\\d+)\\s*(minutes?|mins?|min|hours?|hrs?|hr)\\b",
+        RegexOption.IGNORE_CASE,
+    )
+    private val SAVE_NOTE_REGEX = Regex(
+        "^(?:hey\\s+maddy[,\\s]+|please\\s+)?(?:take\\s+a\\s+note|save\\s+(?:a\\s+)?note|make\\s+(?:a\\s+)?note|add\\s+(?:a\\s+)?note|note\\s+that|jot\\s+down)(?:\\s+(?:that|saying|about))?\\s*[:\\-]?\\s*(.+)$",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+    )
+    private val LIST_NOTES_REGEX = Regex(
+        "^(?:hey\\s+maddy[,\\s]+|please\\s+)?(?:show|list|view|read|get|open|display)?\\s*(?:all\\s+)?(?:my\\s+)?notes\\s*$",
+        RegexOption.IGNORE_CASE,
+    )
+    private val SEARCH_NOTES_REGEX = Regex(
+        "^(?:hey\\s+maddy[,\\s]+|please\\s+)?(?:find|search|look\\s+up|show|get|open)\\s+(?:my\\s+)?notes?\\s+(?:about|for|on|with|mentioning)\\s+(.+)$",
+        RegexOption.IGNORE_CASE,
+    )
+    private val NOTE_ABOUT_REGEX = Regex(
+        "^(?:hey\\s+maddy[,\\s]+)?(?:my\\s+)?note\\s+about\\s+(.+)$",
+        RegexOption.IGNORE_CASE,
+    )
+
     enum class GateDecision {
         EXECUTE,
         CONFIRM,
@@ -153,6 +190,26 @@ object NeedleRouter {
         val error: String? = null,
     )
 
+    data class NoteEntry(
+        val id: Long,
+        val title: String,
+        val body: String,
+        val createdAt: Long,
+    )
+
+    data class NoteSaveResult(
+        val ok: Boolean,
+        val note: NoteEntry? = null,
+        val error: String? = null,
+    )
+
+    data class NoteSearchResult(
+        val ok: Boolean,
+        val query: String? = null,
+        val notes: List<NoteEntry> = emptyList(),
+        val error: String? = null,
+    )
+
     private val nativeLoadError: String?
     private val nativeLoaded: Boolean
 
@@ -180,6 +237,9 @@ object NeedleRouter {
     private external fun nativeListPdfsNeedingOcr(dbPath: String, limit: Int): String
     private external fun nativeUpsertPdfOcrText(dbPath: String, path: String, ocrText: String): String
     private external fun nativePdfIndexStats(dbPath: String): String
+    private external fun nativeSaveNote(dbPath: String, title: String, body: String): String
+    private external fun nativeSearchNotes(dbPath: String, query: String): String
+    private external fun nativeListNotes(dbPath: String, limit: Int): String
 
     fun getModelFile(context: Context): File = File(context.applicationContext.filesDir, MODEL_ASSET)
 
@@ -349,10 +409,259 @@ object NeedleRouter {
         )
     }
 
+    /** Saves an offline note into the Rust SQLite FTS5 notes table. */
+    fun saveNote(context: Context, title: String, body: String): NoteSaveResult {
+        if (!nativeLoaded) {
+            return NoteSaveResult(ok = false, error = nativeLoadError ?: "libmaddy_core.so is not loaded.")
+        }
+        val dbPath = getPdfIndexFile(context).absolutePath
+        val raw = runCatching { nativeSaveNote(dbPath, title, body) }.getOrNull()
+            ?: return NoteSaveResult(ok = false, error = "save_note call failed.")
+        val json = runCatching { JSONObject(raw) }.getOrNull()
+            ?: return NoteSaveResult(ok = false, error = "Invalid save_note JSON.")
+        val noteObj = json.optJSONObject("note")
+        val entry = noteObj?.let {
+            NoteEntry(
+                id = it.optLong("id", 0L),
+                title = it.optString("title"),
+                body = it.optString("body"),
+                createdAt = it.optLong("created_at", 0L),
+            )
+        }
+        return NoteSaveResult(
+            ok = json.optBoolean("ok", false),
+            note = entry,
+            error = json.nullableString("error"),
+        )
+    }
+
+    /** Searches offline notes via Rust FTS5 (BM25 + OR fallback). */
+    fun searchNotes(context: Context, query: String): NoteSearchResult {
+        if (!nativeLoaded) {
+            return NoteSearchResult(ok = false, query = query, error = nativeLoadError ?: "libmaddy_core.so is not loaded.")
+        }
+        val dbPath = getPdfIndexFile(context).absolutePath
+        val raw = runCatching { nativeSearchNotes(dbPath, query) }.getOrNull()
+            ?: return NoteSearchResult(ok = false, query = query, error = "search_notes call failed.")
+        return parseNoteListResult(raw)
+    }
+
+    /** Lists the most recent offline notes. */
+    fun listNotes(context: Context, limit: Int = 10): NoteSearchResult {
+        if (!nativeLoaded) {
+            return NoteSearchResult(ok = false, error = nativeLoadError ?: "libmaddy_core.so is not loaded.")
+        }
+        val dbPath = getPdfIndexFile(context).absolutePath
+        val raw = runCatching { nativeListNotes(dbPath, limit) }.getOrNull()
+            ?: return NoteSearchResult(ok = false, error = "list_notes call failed.")
+        return parseNoteListResult(raw)
+    }
+
+    private fun parseNoteListResult(raw: String): NoteSearchResult {
+        val json = runCatching { JSONObject(raw) }.getOrNull()
+            ?: return NoteSearchResult(ok = false, error = "Invalid notes JSON.")
+        val array = json.optJSONArray("notes")
+        val notes = buildList {
+            if (array != null) {
+                for (i in 0 until array.length()) {
+                    val item = array.optJSONObject(i) ?: continue
+                    add(
+                        NoteEntry(
+                            id = item.optLong("id", 0L),
+                            title = item.optString("title"),
+                            body = item.optString("body"),
+                            createdAt = item.optLong("created_at", 0L),
+                        ),
+                    )
+                }
+            }
+        }
+        return NoteSearchResult(
+            ok = json.optBoolean("ok", false),
+            query = json.nullableString("query"),
+            notes = notes,
+            error = json.nullableString("error"),
+        )
+    }
+
+    /**
+     * Unified deterministic pre-router running BEFORE `Needle 3`.
+     * Executes Alarms, Reminders, Notes, and Document lookups in <100 ms at ~50 MB RAM
+     * without ever waking the 1B GGUF model.
+     */
+    fun matchFastPreRoute(command: String): RouteResult? {
+        val text = command.trim()
+        if (text.isEmpty()) return null
+
+        matchAlarmPreRoute(text)?.let { return it }
+        matchReminderPreRoute(text)?.let { return it }
+        matchNotePreRoute(text)?.let { return it }
+        matchDocumentPreRoute(text)?.let { return it }
+        return null
+    }
+
+    private fun fastRouteResult(name: String, args: JSONObject, reason: String): RouteResult =
+        RouteResult(
+            success = true,
+            confidence = 1.0,
+            decision = GateDecision.EXECUTE,
+            toolCalls = listOf(ToolCall(name = name, arguments = args)),
+            suppressedCalls = emptyList(),
+            reasoning = reason,
+            rawJson = "",
+        )
+
+    private fun matchAlarmPreRoute(text: String): RouteResult? {
+        if (!ALARM_TRIGGER_REGEX.containsMatchIn(text)) return null
+        val time = parseClockTime(text) ?: return null
+        val (hour, minute, matchedSpan) = time
+        val label = extractAlarmLabel(text, matchedSpan)
+        val args = JSONObject()
+            .put("hour", hour)
+            .put("minute", minute)
+            .put("label", label)
+        return fastRouteResult("set_alarm", args, "Deterministic alarm pre-router")
+    }
+
+    private fun matchReminderPreRoute(text: String): RouteResult? {
+        if (LIST_REMINDERS_REGEX.containsMatchIn(text)) {
+            return fastRouteResult("list_reminders", JSONObject(), "Deterministic reminders list pre-router")
+        }
+        if (!REMINDER_TRIGGER_REGEX.containsMatchIn(text)) return null
+
+        val delayMatch = DELAY_REGEX.find(text)
+        if (delayMatch != null) {
+            val amount = delayMatch.groupValues[1].toIntOrNull()?.coerceAtLeast(1) ?: return null
+            val unit = delayMatch.groupValues[2].lowercase()
+            val delayMinutes = if (unit.startsWith("h")) amount * 60 else amount
+            val title = cleanReminderTitle(
+                text.replaceRange(delayMatch.range, " "),
+            )
+            val args = JSONObject()
+                .put("title", title)
+                .put("delay_minutes", delayMinutes)
+            return fastRouteResult("add_reminder", args, "Deterministic reminder delay pre-router")
+        }
+
+        val clock = parseClockTime(text) ?: return null
+        val (hour, minute, matchedSpan) = clock
+        val hhmm = String.format("%02d:%02d", hour, minute)
+        val title = cleanReminderTitle(
+            text.replaceRange(matchedSpan, " "),
+        )
+        val args = JSONObject()
+            .put("title", title)
+            .put("time_hhmm", hhmm)
+        return fastRouteResult("add_reminder", args, "Deterministic reminder clock pre-router")
+    }
+
+    private fun matchNotePreRoute(text: String): RouteResult? {
+        val saveMatch = SAVE_NOTE_REGEX.matchEntire(text)
+        if (saveMatch != null) {
+            val content = saveMatch.groupValues[1].trim()
+            if (content.isNotEmpty()) {
+                val (title, body) = if (content.contains(':') && content.indexOf(':') < 40) {
+                    val parts = content.split(':', limit = 2)
+                    parts[0].trim() to parts[1].trim().ifEmpty { parts[0].trim() }
+                } else {
+                    "" to content
+                }
+                val args = JSONObject()
+                    .put("title", title)
+                    .put("body", body)
+                return fastRouteResult("save_note", args, "Deterministic save_note pre-router")
+            }
+        }
+        if (LIST_NOTES_REGEX.matches(text)) {
+            return fastRouteResult(
+                "list_notes",
+                JSONObject().put("limit", 10),
+                "Deterministic list_notes pre-router",
+            )
+        }
+        val searchMatch = SEARCH_NOTES_REGEX.matchEntire(text) ?: NOTE_ABOUT_REGEX.matchEntire(text)
+        if (searchMatch != null) {
+            val query = searchMatch.groupValues[1].trim()
+            if (query.isNotEmpty()) {
+                return fastRouteResult(
+                    "search_notes",
+                    JSONObject().put("query", query),
+                    "Deterministic search_notes pre-router",
+                )
+            }
+        }
+        return null
+    }
+
+    private data class ParsedClock(val hour: Int, val minute: Int, val range: IntRange)
+
+    private fun parseClockTime(text: String): ParsedClock? {
+        val lower = text.lowercase()
+        val hasMorningHint = Regex("\\b(morning|tomorrow\\s+morning)\\b").containsMatchIn(lower)
+        val hasEveningHint = Regex("\\b(evening|tonight|night|afternoon)\\b").containsMatchIn(lower)
+
+        val candidates = TIME_TOKEN_REGEX.findAll(text).toList()
+        for (match in candidates) {
+            val rawHour = match.groupValues[1].toIntOrNull() ?: continue
+            val hasMinute = match.groupValues[2].isNotEmpty()
+            val minute = match.groupValues[2].toIntOrNull() ?: 0
+            val meridiem = match.groupValues[3].lowercase().replace(".", "")
+
+            // Skip bare numbers without ':' or am/pm unless preceded by at/for.
+            if (!hasMinute && meridiem.isEmpty()) {
+                val prefix = text.substring(0, match.range.first).trimEnd().lowercase()
+                if (!prefix.endsWith("at") && !prefix.endsWith("for")) continue
+            }
+            if (minute !in 0..59) continue
+
+            val hour = when {
+                meridiem == "am" -> {
+                    if (rawHour !in 1..12) continue
+                    if (rawHour == 12) 0 else rawHour
+                }
+                meridiem == "pm" -> {
+                    if (rawHour !in 1..12) continue
+                    if (rawHour == 12) 12 else rawHour + 12
+                }
+                rawHour in 0..23 -> {
+                    if (hasEveningHint && rawHour in 1..11) rawHour + 12
+                    else if (hasMorningHint && rawHour == 12) 0
+                    else rawHour
+                }
+                else -> continue
+            }
+            return ParsedClock(hour, minute, match.range)
+        }
+        return null
+    }
+
+    private fun extractAlarmLabel(text: String, timeRange: IntRange): String {
+        val after = text.substring((timeRange.last + 1).coerceAtMost(text.length)).trim()
+        val labelMatch = Regex("^(?:for|to|called|labeled|named)\\s+(.+)$", RegexOption.IGNORE_CASE)
+            .matchEntire(after)
+        return labelMatch?.groupValues?.get(1)?.trim().orEmpty()
+    }
+
+    private fun cleanReminderTitle(raw: String): String {
+        val cleaned = raw
+            .replace(Regex("^(?:hey\\s+maddy[,\\s]+|please\\s+)?", RegexOption.IGNORE_CASE), "")
+            .replace(
+                Regex("\\b(?:remind(?:\\s+me)?|set\\s+(?:a\\s+)?reminder|add\\s+(?:a\\s+)?reminder)\\b", RegexOption.IGNORE_CASE),
+                " ",
+            )
+            .replace(Regex("\\b(?:at|for|on|tomorrow|tonight|morning|evening|afternoon)\\s*$", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("^(?:\\s*(?:to|about|that|for|at)\\s+)+", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\s+(?:at|for)\\s*$", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return cleaned.ifEmpty { "Reminder" }
+            .replaceFirstChar { ch -> if (ch.isLowerCase()) ch.titlecase() else ch.toString() }
+    }
+
     /**
      * Fast deterministic pre-router for natural document/certificate requests.
      * Runs before `Needle 3` so queries like "give me Java compilation certificate"
-     * or "share my resume" route directly to `search_pdfs` and never wake the 2B model.
+     * or "share my resume" route directly to `search_pdfs` and never wake the 1B model.
      */
     fun matchDocumentPreRoute(command: String): RouteResult? {
         val text = command.trim()
@@ -461,7 +770,7 @@ object NeedleRouter {
                 rawJson = "",
             )
         }
-        matchDocumentPreRoute(text)?.let { return it }
+        matchFastPreRoute(text)?.let { return it }
         if (!nativeLoaded) {
             return fallbackToAgent(
                 text,

@@ -20,6 +20,10 @@ pub const ALLOWED_TOOLS: &[&str] = &[
     "open_settings",
     "find_duplicates",
     "search_pdfs",
+    "set_alarm",
+    "add_reminder",
+    "save_note",
+    "search_notes",
     "wake_maddy_agent",
 ];
 
@@ -28,7 +32,8 @@ pub const ALLOWED_SETTINGS_SECTIONS: &[&str] = &["developer", "usb_debugging"];
 #[cfg(target_os = "android")]
 const SYSTEM_PROMPT: &str = "You are MaddyControl's fast on-device device-reflex router on Android. \
 Pick the single best matching device tool for the user's command. \
-Use find_duplicates for duplicate scans and search_pdfs to find, locate, pull up, or share PDFs/certificates. \
+Use set_alarm for alarms, add_reminder for reminders, save_note/search_notes for notes, \
+find_duplicates for duplicate scans, and search_pdfs to find, locate, pull up, or share PDFs/certificates. \
 Use wake_maddy_agent only for organizing files, summarizing/reading PDF contents, research, or general chat. \
 Keep argument values faithful to what the user said.";
 
@@ -140,6 +145,88 @@ pub fn tool_schemas_json() -> &'static str {
           "enum": ["find", "share"],
           "description": "Use 'share' when the user asks to share or send the PDF; otherwise 'find'.",
           "default": "find"
+        }
+      },
+      "required": ["query"]
+    }
+  },
+  {
+    "name": "set_alarm",
+    "description": "Set an alarm or wake-up call on the phone clock.",
+    "triggers": ["(?i)\\b(alarm|wake me up)\\b"],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "hour": {
+          "type": "integer",
+          "description": "Hour in 24-hour format (0 to 23)."
+        },
+        "minute": {
+          "type": "integer",
+          "description": "Minute (0 to 59).",
+          "default": 0
+        },
+        "label": {
+          "type": "string",
+          "description": "Optional alarm label.",
+          "default": ""
+        }
+      },
+      "required": ["hour"]
+    }
+  },
+  {
+    "name": "add_reminder",
+    "description": "Create an offline reminder after a delay in minutes or at a specific time (HH:mm).",
+    "triggers": ["(?i)\\b(remind|reminder)\\b"],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "description": "What to remind the user about."
+        },
+        "delay_minutes": {
+          "type": "integer",
+          "description": "Minutes from now, if relative delay was specified."
+        },
+        "time_hhmm": {
+          "type": "string",
+          "description": "Clock time in 24-hour HH:mm format, if a clock time was specified."
+        }
+      },
+      "required": ["title"]
+    }
+  },
+  {
+    "name": "save_note",
+    "description": "Save, write down, or take a personal offline note.",
+    "triggers": ["(?i)\\b(take a note|save note|save a note|note that)\\b"],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "description": "Short note title (optional).",
+          "default": ""
+        },
+        "body": {
+          "type": "string",
+          "description": "Text of the note to save."
+        }
+      },
+      "required": ["body"]
+    }
+  },
+  {
+    "name": "search_notes",
+    "description": "Search or find saved personal notes by keyword.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Keywords to search in saved notes."
         }
       },
       "required": ["query"]
@@ -346,6 +433,22 @@ fn normalize_tool_call(raw: &Value) -> Option<ToolCall> {
                     _ => "find",
                 };
                 map.insert("action".to_string(), Value::String(normalized.to_string()));
+            }
+            "set_alarm" => {
+                let hour = map.get("hour").and_then(Value::as_i64)?;
+                let minute = map.get("minute").and_then(Value::as_i64).unwrap_or(0);
+                if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) {
+                    return None;
+                }
+                map.insert("minute".to_string(), Value::from(minute));
+                if !map.contains_key("label") {
+                    map.insert("label".to_string(), Value::String(String::new()));
+                }
+            }
+            "save_note" => {
+                if !map.contains_key("title") {
+                    map.insert("title".to_string(), Value::String(String::new()));
+                }
             }
             _ => {}
         }
@@ -766,7 +869,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_schema_declares_seven_tools_and_constraints() {
+    fn tool_schema_declares_eleven_tools_and_constraints() {
         let parsed: Value = serde_json::from_str(tool_schemas_json()).expect("valid tool JSON");
         let tools = parsed.as_array().expect("tool list");
         let names: Vec<&str> = tools
@@ -774,9 +877,13 @@ mod tests {
             .filter_map(|t| t.get("name").and_then(Value::as_str))
             .collect();
         assert_eq!(names, ALLOWED_TOOLS);
-        assert_eq!(names.len(), 7);
+        assert_eq!(names.len(), 11);
         assert!(names.contains(&"find_duplicates"));
         assert!(names.contains(&"search_pdfs"));
+        assert!(names.contains(&"set_alarm"));
+        assert!(names.contains(&"add_reminder"));
+        assert!(names.contains(&"save_note"));
+        assert!(names.contains(&"search_notes"));
         assert!(!names.contains(&"organize_files"));
         assert!(!names.contains(&"open_pdf"));
         assert!(!names.contains(&"wake_maddy_chat"));

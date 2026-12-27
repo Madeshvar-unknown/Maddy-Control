@@ -12,11 +12,15 @@ import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.AlarmClock
 import android.provider.ContactsContract
 import android.provider.Settings
 import android.util.Log
 import androidx.core.content.FileProvider
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -1048,6 +1052,239 @@ class DeviceActions(context: Context) {
             false
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Step 3: Offline Alarms, Reminders & Notes.
+    // -----------------------------------------------------------------------
+
+    /** Fires the system Clock `ACTION_SET_ALARM` intent without leaving Maddy. */
+    fun setAlarm(hour: Int, minute: Int, label: String = ""): ActionReport {
+        if (hour !in 0..23 || minute !in 0..59) {
+            return ActionReport(
+                ok = false,
+                log = "set_alarm($hour, $minute): invalid time",
+                message = "Invalid alarm time ($hour:$minute). Use a valid hour (0-23) and minute (0-59).",
+            )
+        }
+        val cleanLabel = label.trim()
+        val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+            putExtra(AlarmClock.EXTRA_HOUR, hour)
+            putExtra(AlarmClock.EXTRA_MINUTES, minute)
+            putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+            if (cleanLabel.isNotEmpty()) putExtra(AlarmClock.EXTRA_MESSAGE, cleanLabel)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val displayTime = formatAlarmTime(hour, minute)
+        val started = runCatching { appContext.startActivity(intent) }.isSuccess
+        return if (started) {
+            val suffix = if (cleanLabel.isNotEmpty()) " labeled \"$cleanLabel\"" else ""
+            ActionReport(
+                ok = true,
+                log = "set_alarm($hour:$minute, \"$cleanLabel\") -> ok",
+                message = "Alarm set for $displayTime$suffix.",
+            )
+        } else {
+            ActionReport(
+                ok = false,
+                log = "set_alarm($hour:$minute): no clock handler",
+                message = "Couldn't set alarm for $displayTime — no Clock app accepted the request.",
+            )
+        }
+    }
+
+    /** Saves a reminder in SQLite and schedules a notification via AlarmManager. */
+    fun addReminder(
+        title: String,
+        delayMinutes: Int? = null,
+        timeHhmm: String? = null,
+    ): ActionReport {
+        val cleanTitle = title.trim().ifEmpty { "Reminder" }
+        val now = System.currentTimeMillis()
+        val triggerAtMs = when {
+            delayMinutes != null && delayMinutes > 0 -> now + delayMinutes * 60_000L
+            !timeHhmm.isNullOrBlank() -> parseNextOccurrenceMs(timeHhmm, now)
+                ?: return ActionReport(
+                    ok = false,
+                    log = "add_reminder($cleanTitle): bad time '$timeHhmm'",
+                    message = "Couldn't understand reminder time \"$timeHhmm\". Try \"in 30 minutes\" or \"8:00 PM\".",
+                )
+            else -> return ActionReport(
+                ok = false,
+                log = "add_reminder($cleanTitle): missing time",
+                message = "Tell me when to remind you (e.g. \"in 30 minutes\" or \"at 8 PM\").",
+            )
+        }
+
+        val id = runCatching { ReminderStore(appContext).insert(cleanTitle, triggerAtMs) }
+            .getOrElse { error ->
+                return ActionReport(
+                    ok = false,
+                    log = "add_reminder($cleanTitle): db error ${error.message}",
+                    message = "Couldn't save reminder: ${error.message}",
+                )
+            }
+
+        val exact = ReminderReceiver.schedule(appContext, id, cleanTitle, triggerAtMs)
+        val formattedTime = formatReminderTimestamp(triggerAtMs)
+        val notifDenied = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            appContext.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        val notes = buildList {
+            if (!exact) add("inexact alarm fallback — grant Alarms & reminders for exact timing")
+            if (notifDenied) add("notifications are off")
+        }
+        val extra = if (notes.isNotEmpty()) " (${notes.joinToString("; ")})" else ""
+        return ActionReport(
+            ok = true,
+            log = "add_reminder(#$id, \"$cleanTitle\", exact=$exact) -> $formattedTime",
+            message = "Reminder set: \"$cleanTitle\" for $formattedTime.$extra",
+        )
+    }
+
+    /** Returns upcoming active reminders formatted for chat/UI. */
+    fun listReminders(limit: Int = 20): ActionReport {
+        val items = runCatching { ReminderStore(appContext).listUpcoming(limit) }
+            .getOrElse { error ->
+                return ActionReport(
+                    ok = false,
+                    log = "list_reminders failed: ${error.message}",
+                    message = "Couldn't read reminders: ${error.message}",
+                )
+            }
+        if (items.isEmpty()) {
+            return ActionReport(
+                ok = true,
+                log = "list_reminders: 0 active",
+                message = "You have no upcoming reminders.",
+            )
+        }
+        val formatted = items.joinToString("\n") { reminder ->
+            "• ${reminder.title} — ${formatReminderTimestamp(reminder.triggerAtMs)}"
+        }
+        return ActionReport(
+            ok = true,
+            log = "list_reminders: ${items.size} active",
+            message = "Upcoming reminders (${items.size}):\n$formatted",
+        )
+    }
+
+    /** Saves a note into the Rust SQLite FTS5 notes table. */
+    fun saveNote(title: String, body: String): ActionReport {
+        val result = NeedleRouter.saveNote(appContext, title, body)
+        val saved = result.note
+        return if (result.ok && saved != null) {
+            ActionReport(
+                ok = true,
+                log = "save_note(#${saved.id}, \"${saved.title}\") -> ok",
+                message = "Saved note: \"${saved.title}\"\n${saved.body}",
+            )
+        } else {
+            val error = result.error ?: "save failed"
+            ActionReport(
+                ok = false,
+                log = "save_note failed: $error",
+                message = "Couldn't save note: $error",
+            )
+        }
+    }
+
+    /** Searches offline notes via Rust FTS5 (BM25 + OR fallback for voice typos). */
+    fun searchNotes(query: String): ActionReport {
+        val result = NeedleRouter.searchNotes(appContext, query)
+        if (!result.ok) {
+            val error = result.error ?: "search failed"
+            return ActionReport(
+                ok = false,
+                log = "search_notes($query) failed: $error",
+                message = "Couldn't search notes: $error",
+            )
+        }
+        if (result.notes.isEmpty()) {
+            return ActionReport(
+                ok = true,
+                log = "search_notes($query): 0 matches",
+                message = "No notes found matching \"$query\".",
+            )
+        }
+        val lines = result.notes.joinToString("\n\n") { note ->
+            "• ${note.title}\n  ${note.body}"
+        }
+        return ActionReport(
+            ok = true,
+            log = "search_notes($query): ${result.notes.size} match(es)",
+            message = "Found ${result.notes.size} note(s):\n$lines",
+        )
+    }
+
+    /** Lists the most recent offline notes. */
+    fun listNotes(limit: Int = 10): ActionReport {
+        val result = NeedleRouter.listNotes(appContext, limit)
+        if (!result.ok) {
+            val error = result.error ?: "list failed"
+            return ActionReport(
+                ok = false,
+                log = "list_notes failed: $error",
+                message = "Couldn't list notes: $error",
+            )
+        }
+        if (result.notes.isEmpty()) {
+            return ActionReport(
+                ok = true,
+                log = "list_notes: 0 notes",
+                message = "You don't have any saved notes yet.",
+            )
+        }
+        val lines = result.notes.joinToString("\n\n") { note ->
+            "• ${note.title}\n  ${note.body}"
+        }
+        return ActionReport(
+            ok = true,
+            log = "list_notes: ${result.notes.size} note(s)",
+            message = "Your notes (${result.notes.size}):\n$lines",
+        )
+    }
+
+    private fun parseNextOccurrenceMs(timeHhmm: String, nowMs: Long): Long? {
+        val match = Regex("^(\\d{1,2}):(\\d{2})$").matchEntire(timeHhmm.trim()) ?: return null
+        val hour = match.groupValues[1].toIntOrNull() ?: return null
+        val minute = match.groupValues[2].toIntOrNull() ?: return null
+        if (hour !in 0..23 || minute !in 0..59) return null
+        val cal = Calendar.getInstance().apply {
+            timeInMillis = nowMs
+            set(Calendar.HOUR_OF_DAY, hour)
+            set(Calendar.MINUTE, minute)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+            if (timeInMillis <= nowMs) {
+                add(Calendar.DAY_OF_YEAR, 1)
+            }
+        }
+        return cal.timeInMillis
+    }
+
+    private fun formatAlarmTime(hour: Int, minute: Int): String {
+        val cal = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, hour)
+            set(Calendar.MINUTE, minute)
+        }
+        return SimpleDateFormat("h:mm a", Locale.getDefault()).format(cal.time)
+    }
+
+    private fun formatReminderTimestamp(timeMs: Long): String {
+        val target = Calendar.getInstance().apply { timeInMillis = timeMs }
+        val today = Calendar.getInstance()
+        val tomorrow = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, 1) }
+        val timeText = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(timeMs))
+        return when {
+            sameDay(target, today) -> "Today $timeText"
+            sameDay(target, tomorrow) -> "Tomorrow $timeText"
+            else -> SimpleDateFormat("MMM d, h:mm a", Locale.getDefault()).format(Date(timeMs))
+        }
+    }
+
+    private fun sameDay(a: Calendar, b: Calendar): Boolean =
+        a.get(Calendar.YEAR) == b.get(Calendar.YEAR) &&
+            a.get(Calendar.DAY_OF_YEAR) == b.get(Calendar.DAY_OF_YEAR)
 
     private companion object {
         const val TAG = "MaddyControl"

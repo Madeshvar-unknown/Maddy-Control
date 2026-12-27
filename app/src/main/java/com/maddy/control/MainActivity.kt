@@ -69,6 +69,7 @@ class MainActivity : Activity() {
     private lateinit var chatScroll: ScrollView
     private lateinit var chatContainer: LinearLayout
     private lateinit var logView: TextView
+    private lateinit var modelFileText: TextView
     private lateinit var speedTelemetryText: TextView
     private lateinit var pdfStatsText: TextView
     private lateinit var debugPanel: LinearLayout
@@ -301,7 +302,7 @@ class MainActivity : Activity() {
         return root
     }
 
-    /** Translucent glass status bar: Needle pill, 2B engine pill, Unload 2B, TTS toggle. */
+    /** Translucent glass status bar: Needle pill, 1B engine pill, Unload button, TTS toggle. */
     private fun buildStatusBar(): View {
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -332,7 +333,7 @@ class MainActivity : Activity() {
         engine.view.setPadding(dp(10), dp(6), dp(10), dp(6))
         row.addView(engine.view, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
 
-        unloadAgentButton = pillButton("Unload 2B", getColor(R.color.text_secondary)).apply {
+        unloadAgentButton = pillButton("Unload 1B", getColor(R.color.text_secondary)).apply {
             visibility = View.GONE
             setOnClickListener { agentManager.unload() }
             layoutParams = LinearLayout.LayoutParams(
@@ -389,7 +390,7 @@ class MainActivity : Activity() {
             setTypeface(typeface, Typeface.BOLD)
         })
         titles.addView(TextView(this).apply {
-            text = "Phase 3 · Needle 3 + 2B agent"
+            text = "Phase 3 · Needle 3 + 1B agent"
             setTextColor(getColor(R.color.text_secondary))
             textSize = 12f
         })
@@ -550,12 +551,21 @@ class MainActivity : Activity() {
         }
         content.addView(pdfStatsText)
 
-        speedTelemetryText = TextView(this).apply {
-            text = "2B Speed · TTFT: — ms · — tok/s"
+        modelFileText = TextView(this).apply {
+            text = "Active GGUF: —"
             setTextColor(getColor(R.color.text_secondary))
             typeface = Typeface.MONOSPACE
             textSize = 11f
-            setPadding(dp(4), dp(6), dp(4), dp(4))
+            setPadding(dp(4), dp(4), dp(4), dp(2))
+        }
+        content.addView(modelFileText)
+
+        speedTelemetryText = TextView(this).apply {
+            text = "1B Speed · TTFT: — ms · — tok/s"
+            setTextColor(getColor(R.color.text_secondary))
+            typeface = Typeface.MONOSPACE
+            textSize = 11f
+            setPadding(dp(4), dp(2), dp(4), dp(4))
         }
         content.addView(speedTelemetryText)
 
@@ -570,7 +580,20 @@ class MainActivity : Activity() {
     private fun setDebugExpanded(expanded: Boolean) {
         debugPanel.visibility = if (expanded) View.VISIBLE else View.GONE
         debugHeader.text = "${if (expanded) DEBUG_EXPANDED else DEBUG_COLLAPSED}  Debug & Quick Actions"
-        if (expanded) refreshPdfStats()
+        if (expanded) {
+            refreshPdfStats()
+            refreshActiveModelInfo()
+        }
+    }
+
+    private fun refreshActiveModelInfo() {
+        if (!::modelFileText.isInitialized || !::agentManager.isInitialized) return
+        val name = agentManager.activeModelFileName()
+        modelFileText.text = if (!name.isNullOrBlank()) {
+            "Active GGUF: $name"
+        } else {
+            "Active GGUF: none in ${MaddyAgentManager.MODELS_DIR}"
+        }
     }
 
     private fun refreshPdfStats() {
@@ -734,7 +757,7 @@ class MainActivity : Activity() {
         SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
 
     // -----------------------------------------------------------------------
-    // Tier 2: Lazy-loaded 2B GGUF Agent lifecycle & streaming callbacks.
+    // Tier 2: Lazy-loaded 1B GGUF Agent lifecycle & streaming callbacks.
     // -----------------------------------------------------------------------
 
     private fun initAgentManager() {
@@ -801,9 +824,11 @@ class MainActivity : Activity() {
                 }
 
                 override fun onMetricsUpdated(metrics: MaddyLlmEngine.Metrics) {
+                    val label = dynamicModelTag(agentManager.activeModelFileName())
                     val line = String.format(
                         Locale.US,
-                        "2B Speed · TTFT: %.0f ms · %.1f tok/s (%d tok, KV %d/%d)",
+                        "%s Speed · TTFT: %.0f ms · %.1f tok/s (%d tok, KV %d/%d)",
+                        label,
                         metrics.ttftMs,
                         metrics.tokPerSec,
                         metrics.tokens,
@@ -813,10 +838,17 @@ class MainActivity : Activity() {
                     if (::speedTelemetryText.isInitialized) {
                         speedTelemetryText.text = line
                     }
+                    refreshActiveModelInfo()
                     Log.d(TAG, line)
                 }
             },
         )
+    }
+
+    private fun dynamicModelTag(fileName: String?): String {
+        if (fileName.isNullOrBlank()) return "1B"
+        val match = Regex("(\\d+(?:\\.\\d+)?[bBmM])").find(fileName)
+        return match?.groupValues?.get(1)?.uppercase(Locale.US) ?: "1B"
     }
 
     private fun showAgentStatus(state: MaddyAgentManager.AgentState, detail: String?) {
@@ -827,18 +859,27 @@ class MainActivity : Activity() {
             MaddyAgentManager.AgentState.NO_MODEL -> getColor(R.color.danger)
             MaddyAgentManager.AgentState.IDLE -> getColor(R.color.text_secondary)
         }
+        val modelName = if (::agentManager.isInitialized) agentManager.activeModelFileName() else null
+        val tag = dynamicModelTag(modelName)
         agentDot.setTextColor(color)
         agentText.setTextColor(color)
-        agentText.text = state.badge
+        agentText.text = when (state) {
+            MaddyAgentManager.AgentState.IDLE -> "$tag Agent · IDLE (~50MB)"
+            MaddyAgentManager.AgentState.LOADING -> "LOADING $tag…"
+            MaddyAgentManager.AgentState.LOADED -> "$tag LOADED"
+            MaddyAgentManager.AgentState.NO_MODEL -> "$tag NO GGUF"
+        }
         if (::unloadAgentButton.isInitialized) {
+            unloadAgentButton.text = "Unload $tag"
             unloadAgentButton.visibility = when (state) {
                 MaddyAgentManager.AgentState.LOADED,
                 MaddyAgentManager.AgentState.LOADING -> View.VISIBLE
                 else -> View.GONE
             }
         }
+        refreshActiveModelInfo()
         if (!detail.isNullOrBlank()) {
-            log("2B Agent: $detail")
+            log("$tag Agent: $detail")
         }
     }
 
@@ -1683,6 +1724,15 @@ class MainActivity : Activity() {
             REQUEST_BLUETOOTH -> {
                 log(if (granted) "Bluetooth permission granted." else "Bluetooth permission denied.")
             }
+            REQUEST_NOTIFICATIONS -> {
+                log(
+                    if (granted) {
+                        "Notifications granted — reminders will alert with sound and vibration."
+                    } else {
+                        "Notifications denied — reminders are saved, but alerts stay hidden."
+                    },
+                )
+            }
         }
     }
 
@@ -1707,9 +1757,10 @@ class MainActivity : Activity() {
         }
 
         worker.execute {
-            // Fast deterministic document pre-router runs BEFORE Needle 3 so
-            // certificate/resume/PDF requests execute immediately without waking 2B.
-            NeedleRouter.matchDocumentPreRoute(text)?.let { preRouted ->
+            // Fast deterministic pre-router runs BEFORE Needle 3 so alarms,
+            // reminders, notes, and certificate/PDF lookups execute in <100 ms
+            // at ~50 MB RAM without ever waking the 1B GGUF model.
+            NeedleRouter.matchFastPreRoute(text)?.let { preRouted ->
                 main.post { handleRouteResult(preRouted) }
                 return@execute
             }
@@ -1906,6 +1957,54 @@ class MainActivity : Activity() {
                     )
                 }
             }
+            "set_alarm" -> {
+                val hour = call.arguments.optInt("hour", -1)
+                val minute = call.arguments.optInt("minute", 0)
+                val label = call.arguments.optString("label", "")
+                val result = actions.setAlarm(hour, minute, label)
+                Outcome(log = "${result.log} [$scoreText]", message = result.message)
+            }
+            "add_reminder" -> {
+                val title = call.arguments.optString("title", "Reminder")
+                val delay = if (call.arguments.has("delay_minutes") && !call.arguments.isNull("delay_minutes")) {
+                    call.arguments.optInt("delay_minutes").takeIf { it > 0 }
+                } else {
+                    null
+                }
+                val hhmm = call.arguments.optString("time_hhmm").takeIf { it.isNotBlank() }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    !hasPermission(Manifest.permission.POST_NOTIFICATIONS)
+                ) {
+                    main.post {
+                        requestPermissions(
+                            arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                            REQUEST_NOTIFICATIONS,
+                        )
+                    }
+                }
+                val result = actions.addReminder(title, delay, hhmm)
+                Outcome(log = "${result.log} [$scoreText]", message = result.message)
+            }
+            "list_reminders" -> {
+                val result = actions.listReminders()
+                Outcome(log = "${result.log} [$scoreText]", message = result.message)
+            }
+            "save_note" -> {
+                val title = call.arguments.optString("title", "")
+                val body = call.arguments.optString("body", "")
+                val result = actions.saveNote(title, body)
+                Outcome(log = "${result.log} [$scoreText]", message = result.message)
+            }
+            "search_notes" -> {
+                val query = call.arguments.optString("query", "")
+                val result = actions.searchNotes(query)
+                Outcome(log = "${result.log} [$scoreText]", message = result.message)
+            }
+            "list_notes" -> {
+                val limit = call.arguments.optInt("limit", 10)
+                val result = actions.listNotes(limit)
+                Outcome(log = "${result.log} [$scoreText]", message = result.message)
+            }
             "wake_maddy_agent" -> {
                 val prompt = call.arguments.optString("prompt").trim()
                 main.post {
@@ -1913,7 +2012,7 @@ class MainActivity : Activity() {
                     agentManager.submitPrompt(prompt)
                 }
                 Outcome(
-                    log = "${call.name}($prompt) [$scoreText] -> waking 2B agent",
+                    log = "${call.name}($prompt) [$scoreText] -> waking 1B agent",
                     message = null,
                     deferWakeFinish = true,
                 )
@@ -2131,6 +2230,7 @@ class MainActivity : Activity() {
         const val REQUEST_WAKE_WORD = 103
         const val REQUEST_STORAGE = 104
         const val REQUEST_BLUETOOTH = 105
+        const val REQUEST_NOTIFICATIONS = 106
 
         const val STORAGE_ROOT_PREFIX = "/storage/emulated/0/"
 
