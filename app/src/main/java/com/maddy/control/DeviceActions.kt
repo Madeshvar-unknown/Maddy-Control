@@ -881,6 +881,70 @@ class DeviceActions(context: Context) {
         }
     }
 
+    /** Shares a specific PDF [path] through FileProvider + ACTION_SEND chooser. */
+    fun sharePdf(path: String): ActionReport {
+        val wanted = path.trim().trim('"', '\'').trim()
+        if (wanted.isEmpty()) {
+            return ActionReport(
+                ok = false,
+                log = "share_pdf: empty path",
+                message = "No PDF path was provided.",
+            )
+        }
+        if (!hasStorageAccess()) {
+            return ActionReport(
+                ok = false,
+                log = "share_pdf($wanted): MANAGE_EXTERNAL_STORAGE not granted",
+                message = "All files access is needed to share PDFs.",
+            )
+        }
+        val root = runCatching { Environment.getExternalStorageDirectory().canonicalFile }.getOrNull()
+        val file = runCatching { File(wanted).canonicalFile }.getOrNull()
+        if (root == null || file == null ||
+            !file.path.startsWith(root.path + File.separator) ||
+            !file.isFile
+        ) {
+            return ActionReport(
+                ok = false,
+                log = "share_pdf($wanted): invalid or missing path",
+                message = "I couldn't find that PDF file.",
+            )
+        }
+        val shared = runCatching {
+            val uri = FileProvider.getUriForFile(
+                appContext,
+                "${appContext.packageName}.fileprovider",
+                file,
+            )
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/pdf"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(sendIntent, "Share ${file.name}").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            appContext.startActivity(chooser)
+            true
+        }.getOrElse { error ->
+            Log.w(TAG, "PDF share failed: ${error.message}")
+            false
+        }
+        return if (shared) {
+            ActionReport(
+                ok = true,
+                log = "share_pdf(${file.absolutePath}) -> chooser opened",
+                message = "Sharing ${file.name}.",
+            )
+        } else {
+            ActionReport(
+                ok = false,
+                log = "share_pdf(${file.absolutePath}): failed",
+                message = "Couldn't open the share sheet for ${file.name}.",
+            )
+        }
+    }
+
     /**
      * Resolves [path] under shared storage (or via the PDF index when a name/query
      * is supplied) and extracts cleaned plain text through the Rust core.

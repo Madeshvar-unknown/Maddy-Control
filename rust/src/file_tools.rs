@@ -22,7 +22,7 @@ const HASH_BUFFER_BYTES: usize = 64 * 1024;
 pub const MIN_DUPLICATE_BYTES: u64 = 51_200;
 
 /// Personal user directories scanned when no specific folder (or "all") is requested.
-const ALLOWED_USER_DIRS: &[&str] = &[
+pub(crate) const ALLOWED_USER_DIRS: &[&str] = &[
     "Download",
     "Documents",
     "DCIM/Camera",
@@ -167,7 +167,7 @@ fn standard_alias(name: &str) -> Option<&'static str> {
 }
 
 /// Normalizes a path relative to [root] using forward slashes.
-fn relative_posix(root: &Path, path: &Path) -> String {
+pub(crate) fn relative_posix(root: &Path, path: &Path) -> String {
     let rel = path.strip_prefix(root).unwrap_or(path);
     rel.components()
         .filter_map(|c| match c {
@@ -194,7 +194,7 @@ fn is_whatsapp_media_ancestor(rel_lower: &str) -> bool {
 
 /// Returns `true` when [rel] is a blocked system directory, hidden dot-folder,
 /// or a `com.*` package directory outside the explicit WhatsApp Media paths.
-fn is_blocked_dir(rel: &str) -> bool {
+pub(crate) fn is_blocked_dir(rel: &str) -> bool {
     let rel_lower = rel.to_ascii_lowercase();
     if rel_lower.is_empty() {
         return false;
@@ -273,7 +273,7 @@ struct CandidateFile {
 }
 
 /// Priority rank for keeping the original (lower is better).
-fn folder_priority(rel: &str) -> u8 {
+pub(crate) fn folder_priority(rel: &str) -> u8 {
     let lower = rel.to_ascii_lowercase();
     if lower.starts_with("documents/") || lower.starts_with("dcim/camera/") {
         0
@@ -537,7 +537,7 @@ fn prehash(path: &Path, size: u64) -> Option<blake3::Hash> {
     Some(blake3::hash(&buffer[..filled]))
 }
 
-fn full_hash(path: &Path) -> Option<blake3::Hash> {
+pub(crate) fn full_hash(path: &Path) -> Option<blake3::Hash> {
     let mut file = File::open(path).ok()?;
     let mut hasher = Hasher::new();
     let mut buffer = vec![0u8; HASH_BUFFER_BYTES];

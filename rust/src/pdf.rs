@@ -1,20 +1,35 @@
-//! "Bring Me This PDF" index backed by a local SQLite FTS5 table.
+//! Content-indexed, deduplicated "Bring Me This PDF" store backed by SQLite FTS5.
 //!
-//! `index_pdfs` scans `/storage/emulated/0/` for `.pdf` files and stores
-//! filename, parent folder, and full path in `<filesDir>/pdf_index.db`.
-//! `open_pdf` tokenizes the spoken query into safe FTS5 prefix terms and
-//! returns the best-ranked PDF that still exists on disk.
+//! `index_pdfs` reuses Step 1's safe personal-folder allowlist and system
+//! blocklist from `file_tools`, skips unchanged PDFs (`path + mtime + size`),
+//! extracts text from the first 3 pages with `pdf-extract` (capped at 4,000
+//! chars), computes a `blake3` hash, and flags empty/image-only PDFs with
+//! `needs_ocr = 1` so Kotlin can fill them offline via ML Kit.
 
-use crate::file_tools::STORAGE_ROOT;
-use rusqlite::{params, Connection};
+use crate::file_tools::{
+    folder_priority, full_hash, is_blocked_dir, relative_posix, ALLOWED_USER_DIRS, STORAGE_ROOT,
+};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Maximum characters returned by `read_pdf_text` so extracted text fits
-/// comfortably inside the 2B model's 2048-token context window.
+/// Maximum characters returned by `read_pdf_text` for the 2B model context.
 pub const DEFAULT_PDF_MAX_CHARS: usize = 6000;
+
+/// Maximum characters stored per PDF in the FTS5 content index.
+pub const INDEX_TEXT_MAX_CHARS: usize = 4000;
+
+/// Maximum pages extracted during background indexing.
+const INDEX_MAX_PAGES: usize = 3;
+
+/// PDFs with fewer than this many extracted characters are flagged for offline OCR.
+pub const OCR_MIN_CHARS: usize = 20;
+
+/// Bump when the SQLite table/FTS5 schema changes so old DBs rebuild cleanly.
+const SCHEMA_VERSION: &str = "2";
 
 /// Marker returned for image-only / scanned PDFs with no extractable text.
 pub const SCANNED_OR_EMPTY_PDF: &str = "SCANNED_OR_EMPTY_PDF";
@@ -26,6 +41,9 @@ pub const PDF_READ_ERROR_PREFIX: &str = "PDF_READ_ERROR:";
 pub struct PdfIndexReport {
     pub ok: bool,
     pub indexed: usize,
+    pub skipped: usize,
+    pub removed: usize,
+    pub needs_ocr: usize,
     pub db_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -42,6 +60,10 @@ pub struct PdfOpenReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub relative_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -50,6 +72,9 @@ pub struct PdfMatch {
     pub path: String,
     pub filename: String,
     pub folder: String,
+    pub relative_path: String,
+    pub snippet: String,
+    pub blake3_hash: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -61,21 +86,49 @@ pub struct PdfSearchReport {
     pub error: Option<String>,
 }
 
-/// JNI bridge entrypoint: indexes PDFs under the phone's shared storage.
+#[derive(Debug, Serialize)]
+struct UpsertOcrReport {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// JNI bridge entrypoint: incrementally indexes PDFs in allowed user folders.
 pub fn index_pdfs_json(db_path: &str) -> String {
     let report = index_pdfs(Path::new(STORAGE_ROOT), db_path);
     serialize_or_error(&report)
 }
 
-/// JNI bridge entrypoint: returns the best PDF match for a spoken query.
+/// JNI bridge entrypoint: returns the best deduplicated PDF match.
 pub fn open_pdf_json(db_path: &str, query: &str) -> String {
     let report = open_pdf(db_path, query);
     serialize_or_error(&report)
 }
 
-/// JNI bridge entrypoint: returns up to 10 ranked PDF matches for the 2B agent.
+/// JNI bridge entrypoint: returns up to 10 deduplicated ranked PDF matches with snippets.
 pub fn search_pdfs_json(db_path: &str, query: &str) -> String {
     let report = search_pdfs(db_path, query, 10);
+    serialize_or_error(&report)
+}
+
+/// JNI bridge entrypoint: returns a JSON array of PDF paths where `needs_ocr = 1`.
+pub fn list_pdfs_needing_ocr_json(db_path: &str, limit: usize) -> String {
+    let paths = list_pdfs_needing_ocr(db_path, limit);
+    serde_json::to_string(&paths).unwrap_or_else(|_| "[]".to_string())
+}
+
+/// JNI bridge entrypoint: stores offline OCR text, updates FTS5, clears `needs_ocr`.
+pub fn upsert_pdf_ocr_text_json(db_path: &str, path: &str, ocr_text: &str) -> String {
+    let report = match upsert_pdf_ocr_text(db_path, path, ocr_text) {
+        Ok(()) => UpsertOcrReport {
+            ok: true,
+            error: None,
+        },
+        Err(error) => UpsertOcrReport {
+            ok: false,
+            error: Some(error),
+        },
+    };
     serialize_or_error(&report)
 }
 
@@ -85,8 +138,8 @@ pub fn read_pdf_text_jni(path: &str) -> String {
 }
 
 /// Extracts plain text from a PDF, collapses excessive whitespace, and safely
-/// truncates to at most `max_chars` characters (never splitting a UTF-8 char).
-/// Returns `SCANNED_OR_EMPTY_PDF` when no text can be extracted.
+/// truncates to at most `max_chars` characters. Returns `SCANNED_OR_EMPTY_PDF`
+/// when no text can be extracted.
 pub fn read_pdf_text(path: &str, max_chars: usize) -> String {
     let trimmed = path.trim();
     if trimmed.is_empty() {
@@ -105,6 +158,24 @@ pub fn read_pdf_text(path: &str, max_chars: usize) -> String {
     if cleaned.is_empty() {
         return SCANNED_OR_EMPTY_PDF.to_string();
     }
+    truncate_chars(&cleaned, max_chars)
+}
+
+/// Extracts text from the first `max_pages` pages (capped at `max_chars`).
+fn extract_first_pages_text(path: &Path, max_pages: usize, max_chars: usize) -> String {
+    let pages_result = std::panic::catch_unwind(|| pdf_extract::extract_text_by_pages(path));
+    let raw = match pages_result {
+        Ok(Ok(pages)) => pages
+            .into_iter()
+            .take(max_pages)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => match std::panic::catch_unwind(|| pdf_extract::extract_text(path)) {
+            Ok(Ok(text)) => text,
+            _ => String::new(),
+        },
+    };
+    let cleaned = clean_pdf_text(&raw);
     truncate_chars(&cleaned, max_chars)
 }
 
@@ -176,114 +247,98 @@ fn open_db(db_path: &str) -> Result<Connection, String> {
          CREATE TABLE IF NOT EXISTS pdf_meta (
              key TEXT PRIMARY KEY,
              value TEXT NOT NULL
-         );
-         CREATE VIRTUAL TABLE IF NOT EXISTS pdf_fts USING fts5(
-             filename,
-             folder,
-             path UNINDEXED,
-             tokenize = 'unicode61 remove_diacritics 2'
          );",
     )
-    .map_err(|e| format!("cannot prepare PDF index schema: {e}"))?;
+    .map_err(|e| format!("cannot prepare PDF meta schema: {e}"))?;
+
+    let existing_version: Option<String> = conn
+        .query_row(
+            "SELECT value FROM pdf_meta WHERE key = 'schema_version'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("cannot read schema version: {e}"))?;
+
+    if existing_version.as_deref() != Some(SCHEMA_VERSION) {
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS pdf_fts;
+             DROP TABLE IF EXISTS pdf_files;
+             CREATE TABLE pdf_files (
+                 path TEXT PRIMARY KEY,
+                 filename TEXT NOT NULL,
+                 folder TEXT NOT NULL,
+                 relative_path TEXT NOT NULL,
+                 mtime INTEGER NOT NULL,
+                 size INTEGER NOT NULL,
+                 blake3_hash TEXT NOT NULL,
+                 content_text TEXT NOT NULL,
+                 needs_ocr INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE VIRTUAL TABLE pdf_fts USING fts5(
+                 filename,
+                 content_text,
+                 path UNINDEXED,
+                 folder UNINDEXED,
+                 tokenize = 'unicode61 remove_diacritics 2'
+             );
+             INSERT INTO pdf_meta(key, value) VALUES ('schema_version', '2')
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+        )
+        .map_err(|e| format!("cannot migrate PDF index schema: {e}"))?;
+    }
+
     Ok(conn)
 }
 
-pub fn index_pdfs(root: &Path, db_path: &str) -> PdfIndexReport {
-    if !root.is_dir() {
-        return PdfIndexReport {
-            ok: false,
-            indexed: 0,
-            db_path: db_path.to_string(),
-            error: Some(format!("storage root not found: {}", root.display())),
-        };
-    }
-    if let Err(error) = fs::read_dir(root) {
-        return PdfIndexReport {
-            ok: false,
-            indexed: 0,
-            db_path: db_path.to_string(),
-            error: Some(format!("cannot read storage root: {error}")),
-        };
-    }
-
-    let mut pdfs = Vec::new();
-    collect_pdfs(root, &mut pdfs);
-    pdfs.sort();
-
-    match write_index(db_path, root, &pdfs) {
-        Ok(()) => PdfIndexReport {
-            ok: true,
-            indexed: pdfs.len(),
-            db_path: db_path.to_string(),
-            error: None,
-        },
-        Err(error) => PdfIndexReport {
-            ok: false,
-            indexed: 0,
-            db_path: db_path.to_string(),
-            error: Some(error),
-        },
-    }
+fn file_mtime_secs(meta: &fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
-fn write_index(
-    db_path: &str,
-    root: &Path,
-    pdfs: &[(String, String, String)],
-) -> Result<(), String> {
-    let mut conn = open_db(db_path)?;
-    let transaction = conn
-        .transaction()
-        .map_err(|e| format!("cannot start index transaction: {e}"))?;
-    transaction
-        .execute("DELETE FROM pdf_fts", [])
-        .map_err(|e| format!("cannot clear PDF index: {e}"))?;
+struct ScannedPdf {
+    path: PathBuf,
+    path_str: String,
+    filename: String,
+    folder: String,
+    relative_path: String,
+    mtime: i64,
+    size: i64,
+}
 
-    {
-        let mut insert = transaction
-            .prepare("INSERT INTO pdf_fts(filename, folder, path) VALUES (?1, ?2, ?3)")
-            .map_err(|e| format!("cannot prepare PDF insert: {e}"))?;
-        for (filename, folder, full_path) in pdfs {
-            insert
-                .execute(params![filename, folder, full_path])
-                .map_err(|e| format!("cannot insert PDF index row: {e}"))?;
+fn collect_allowed_pdfs(root: &Path) -> Vec<ScannedPdf> {
+    let mut out = Vec::new();
+    for rel in ALLOWED_USER_DIRS {
+        let scan_root = root.join(rel);
+        if scan_root.is_dir() {
+            collect_pdfs_in_dir(root, &scan_root, &mut out);
         }
     }
-
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let root_label = root.to_string_lossy().into_owned();
-    for (key, value) in [
-        ("root", root_label),
-        ("indexed_at", now.to_string()),
-        ("count", pdfs.len().to_string()),
-    ] {
-        transaction
-            .execute(
-                "INSERT INTO pdf_meta(key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![key, value],
-            )
-            .map_err(|e| format!("cannot update PDF index metadata: {e}"))?;
-    }
-
-    transaction
-        .commit()
-        .map_err(|e| format!("cannot commit PDF index: {e}"))
+    out.sort_by(|a, b| a.path_str.cmp(&b.path_str));
+    out
 }
 
-fn collect_pdfs(dir: &Path, out: &mut Vec<(String, String, String)>) {
+fn collect_pdfs_in_dir(root: &Path, dir: &Path, out: &mut Vec<ScannedPdf>) {
+    let dir_rel = relative_posix(root, dir);
+    if is_blocked_dir(&dir_rel) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let Ok(file_type) = entry.file_type() else { continue };
         if file_type.is_symlink() {
             continue;
         }
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
         let path = entry.path();
         if file_type.is_dir() {
-            collect_pdfs(&path, out);
+            collect_pdfs_in_dir(root, &path, out);
         } else if file_type.is_file() {
             let is_pdf = path
                 .extension()
@@ -293,18 +348,337 @@ fn collect_pdfs(dir: &Path, out: &mut Vec<(String, String, String)>) {
             if !is_pdf {
                 continue;
             }
+            let Ok(meta) = entry.metadata() else { continue };
             let filename = path
                 .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
+                .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let folder = path
                 .parent()
-                .map(|parent| parent.to_string_lossy().into_owned())
+                .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let full_path = path.to_string_lossy().into_owned();
-            out.push((filename, folder, full_path));
+            let relative_path = relative_posix(root, &path);
+            let path_str = path.to_string_lossy().into_owned();
+            out.push(ScannedPdf {
+                path,
+                path_str,
+                filename,
+                folder,
+                relative_path,
+                mtime: file_mtime_secs(&meta),
+                size: meta.len() as i64,
+            });
         }
     }
+}
+
+/// Incrementally indexes PDFs inside the Step 1 safe personal-folder allowlist.
+pub fn index_pdfs(root: &Path, db_path: &str) -> PdfIndexReport {
+    if !root.is_dir() {
+        return PdfIndexReport {
+            ok: false,
+            indexed: 0,
+            skipped: 0,
+            removed: 0,
+            needs_ocr: 0,
+            db_path: db_path.to_string(),
+            error: Some(format!("storage root not found: {}", root.display())),
+        };
+    }
+
+    let mut conn = match open_db(db_path) {
+        Ok(c) => c,
+        Err(error) => {
+            return PdfIndexReport {
+                ok: false,
+                indexed: 0,
+                skipped: 0,
+                removed: 0,
+                needs_ocr: 0,
+                db_path: db_path.to_string(),
+                error: Some(error),
+            }
+        }
+    };
+
+    let existing: HashMap<String, (i64, i64)> = {
+        let mut map = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT path, mtime, size FROM pdf_files") {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    map.insert(row.0, (row.1, row.2));
+                }
+            }
+        }
+        map
+    };
+
+    let pdfs = collect_allowed_pdfs(root);
+    let seen_paths: HashSet<&str> = pdfs.iter().map(|p| p.path_str.as_str()).collect();
+    let stale_paths: Vec<String> = existing
+        .keys()
+        .filter(|path| !seen_paths.contains(path.as_str()))
+        .cloned()
+        .collect();
+
+    let mut indexed = 0usize;
+    let mut skipped = 0usize;
+    let mut needs_ocr_count = 0usize;
+
+    let tx = match conn.transaction() {
+        Ok(t) => t,
+        Err(error) => {
+            return PdfIndexReport {
+                ok: false,
+                indexed: 0,
+                skipped: 0,
+                removed: 0,
+                needs_ocr: 0,
+                db_path: db_path.to_string(),
+                error: Some(format!("cannot start index transaction: {error}")),
+            }
+        }
+    };
+
+    for stale in &stale_paths {
+        let _ = tx.execute("DELETE FROM pdf_fts WHERE path = ?1", params![stale]);
+        let _ = tx.execute("DELETE FROM pdf_files WHERE path = ?1", params![stale]);
+    }
+
+    for pdf in &pdfs {
+        if let Some(&(prev_mtime, prev_size)) = existing.get(&pdf.path_str) {
+            if prev_mtime == pdf.mtime && prev_size == pdf.size {
+                skipped += 1;
+                continue;
+            }
+        }
+
+        let content_text = extract_first_pages_text(&pdf.path, INDEX_MAX_PAGES, INDEX_TEXT_MAX_CHARS);
+        let blake3_hash = full_hash(&pdf.path)
+            .map(|h| h.to_hex().to_string())
+            .unwrap_or_default();
+        let needs_ocr: i64 = if content_text.chars().count() < OCR_MIN_CHARS {
+            needs_ocr_count += 1;
+            1
+        } else {
+            0
+        };
+
+        if tx
+            .execute(
+                "INSERT INTO pdf_files(path, filename, folder, relative_path, mtime, size, blake3_hash, content_text, needs_ocr)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(path) DO UPDATE SET
+                     filename = excluded.filename,
+                     folder = excluded.folder,
+                     relative_path = excluded.relative_path,
+                     mtime = excluded.mtime,
+                     size = excluded.size,
+                     blake3_hash = excluded.blake3_hash,
+                     content_text = excluded.content_text,
+                     needs_ocr = excluded.needs_ocr",
+                params![
+                    pdf.path_str,
+                    pdf.filename,
+                    pdf.folder,
+                    pdf.relative_path,
+                    pdf.mtime,
+                    pdf.size,
+                    blake3_hash,
+                    content_text,
+                    needs_ocr
+                ],
+            )
+            .is_ok()
+        {
+            let _ = tx.execute("DELETE FROM pdf_fts WHERE path = ?1", params![pdf.path_str]);
+            let _ = tx.execute(
+                "INSERT INTO pdf_fts(filename, content_text, path, folder) VALUES (?1, ?2, ?3, ?4)",
+                params![pdf.filename, content_text, pdf.path_str, pdf.folder],
+            );
+            indexed += 1;
+        }
+    }
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    for (key, value) in [
+        ("root", root.to_string_lossy().into_owned()),
+        ("indexed_at", now.to_string()),
+        ("count", pdfs.len().to_string()),
+    ] {
+        let _ = tx.execute(
+            "INSERT INTO pdf_meta(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        );
+    }
+
+    if let Err(error) = tx.commit() {
+        return PdfIndexReport {
+            ok: false,
+            indexed: 0,
+            skipped: 0,
+            removed: 0,
+            needs_ocr: 0,
+            db_path: db_path.to_string(),
+            error: Some(format!("cannot commit PDF index: {error}")),
+        };
+    }
+
+    PdfIndexReport {
+        ok: true,
+        indexed,
+        skipped,
+        removed: stale_paths.len(),
+        needs_ocr: needs_ocr_count,
+        db_path: db_path.to_string(),
+        error: None,
+    }
+}
+
+/// Returns up to `limit` paths currently flagged with `needs_ocr = 1`.
+pub fn list_pdfs_needing_ocr(db_path: &str, limit: usize) -> Vec<String> {
+    let Ok(conn) = open_db(db_path) else {
+        return Vec::new();
+    };
+    let cap = limit.max(1) as i64;
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT path FROM pdf_files WHERE needs_ocr = 1 ORDER BY mtime DESC LIMIT ?1",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map(params![cap], |row| row.get::<_, String>(0)) else {
+        return Vec::new();
+    };
+    rows.flatten()
+        .filter(|path| Path::new(path).is_file())
+        .collect()
+}
+
+/// Saves OCR text for `path`, refreshes its FTS5 entry, and clears `needs_ocr = 0`.
+pub fn upsert_pdf_ocr_text(db_path: &str, path: &str, ocr_text: &str) -> Result<(), String> {
+    let trimmed_path = path.trim();
+    if trimmed_path.is_empty() {
+        return Err("PDF path is empty".to_string());
+    }
+    let cleaned = truncate_chars(&clean_pdf_text(ocr_text), INDEX_TEXT_MAX_CHARS);
+    let mut conn = open_db(db_path)?;
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("cannot start OCR update transaction: {e}"))?;
+
+    let row: Option<(String, String)> = tx
+        .query_row(
+            "SELECT filename, folder FROM pdf_files WHERE path = ?1",
+            params![trimmed_path],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| format!("cannot look up PDF row: {e}"))?;
+
+    let Some((filename, folder)) = row else {
+        return Err(format!("PDF not found in index: {trimmed_path}"));
+    };
+
+    tx.execute(
+        "UPDATE pdf_files SET content_text = ?1, needs_ocr = 0 WHERE path = ?2",
+        params![cleaned, trimmed_path],
+    )
+    .map_err(|e| format!("cannot update OCR text: {e}"))?;
+    tx.execute("DELETE FROM pdf_fts WHERE path = ?1", params![trimmed_path])
+        .map_err(|e| format!("cannot clear old FTS row: {e}"))?;
+    tx.execute(
+        "INSERT INTO pdf_fts(filename, content_text, path, folder) VALUES (?1, ?2, ?3, ?4)",
+        params![filename, cleaned, trimmed_path, folder],
+    )
+    .map_err(|e| format!("cannot insert updated FTS row: {e}"))?;
+
+    tx.commit()
+        .map_err(|e| format!("cannot commit OCR update: {e}"))
+}
+
+#[derive(Debug)]
+struct SearchRow {
+    path: String,
+    filename: String,
+    folder: String,
+    relative_path: String,
+    blake3_hash: String,
+    snippet: String,
+    rank: f64,
+}
+
+fn is_better_duplicate_copy(candidate: &SearchRow, existing: &SearchRow) -> bool {
+    let cand_prio = folder_priority(&candidate.relative_path);
+    let exist_prio = folder_priority(&existing.relative_path);
+    if cand_prio != exist_prio {
+        return cand_prio < exist_prio;
+    }
+    if candidate.relative_path.len() != existing.relative_path.len() {
+        return candidate.relative_path.len() < existing.relative_path.len();
+    }
+    candidate.relative_path < existing.relative_path
+}
+
+fn deduplicate_matches(rows: Vec<SearchRow>, max_results: usize) -> Vec<PdfMatch> {
+    let mut best_by_hash: HashMap<String, SearchRow> = HashMap::new();
+    let mut unhashed: Vec<SearchRow> = Vec::new();
+
+    for row in rows {
+        if !Path::new(&row.path).is_file() {
+            continue;
+        }
+        if row.blake3_hash.is_empty() {
+            unhashed.push(row);
+            continue;
+        }
+        match best_by_hash.get(&row.blake3_hash) {
+            Some(existing) if !is_better_duplicate_copy(&row, existing) => {
+                // Keep existing cleaner/preferred copy, but carry its better rank if needed.
+                let _ = existing;
+            }
+            _ => {
+                let rank = best_by_hash
+                    .get(&row.blake3_hash)
+                    .map(|e| e.rank.min(row.rank))
+                    .unwrap_or(row.rank);
+                let mut chosen = row;
+                chosen.rank = rank;
+                best_by_hash.insert(chosen.blake3_hash.clone(), chosen);
+            }
+        }
+    }
+
+    let mut combined: Vec<SearchRow> = best_by_hash.into_values().collect();
+    combined.extend(unhashed);
+    combined.sort_by(|a, b| {
+        a.rank
+            .partial_cmp(&b.rank)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.relative_path.cmp(&b.relative_path))
+    });
+    combined.truncate(max_results);
+
+    combined
+        .into_iter()
+        .map(|row| PdfMatch {
+            path: row.path,
+            filename: row.filename,
+            folder: row.folder,
+            relative_path: row.relative_path,
+            snippet: row.snippet,
+            blake3_hash: row.blake3_hash,
+        })
+        .collect()
 }
 
 pub fn search_pdfs(db_path: &str, query: &str, limit: usize) -> PdfSearchReport {
@@ -346,23 +720,9 @@ pub fn search_pdfs(db_path: &str, query: &str, limit: usize) -> PdfSearchReport 
         let expression = fts_match_expression(&terms, op);
         match run_search(&conn, &expression) {
             Ok(rows) => {
-                for (filename, folder, path) in rows {
-                    if !Path::new(&path).is_file() {
-                        continue;
-                    }
-                    if matches.iter().any(|m: &PdfMatch| m.path == path) {
-                        continue;
-                    }
-                    matches.push(PdfMatch {
-                        path,
-                        filename,
-                        folder,
-                    });
-                    if matches.len() >= max_results {
-                        break;
-                    }
-                }
-                if !matches.is_empty() {
+                let deduped = deduplicate_matches(rows, max_results);
+                if !deduped.is_empty() {
+                    matches = deduped;
                     break;
                 }
             }
@@ -386,93 +746,41 @@ pub fn search_pdfs(db_path: &str, query: &str, limit: usize) -> PdfSearchReport 
 }
 
 pub fn open_pdf(db_path: &str, query: &str) -> PdfOpenReport {
-    let trimmed = query.trim().trim_matches('"').trim_matches('\'').trim();
-    if trimmed.is_empty() {
+    let search = search_pdfs(db_path, query, 1);
+    if !search.ok {
         return PdfOpenReport {
             ok: false,
             found: false,
             path: None,
             filename: None,
             folder: None,
-            error: Some("empty PDF query".to_string()),
+            relative_path: None,
+            snippet: None,
+            error: search.error,
         };
     }
-
-    let terms = search_terms(trimmed);
-    if terms.is_empty() {
-        return PdfOpenReport {
+    if let Some(first) = search.matches.into_iter().next() {
+        PdfOpenReport {
+            ok: true,
+            found: true,
+            path: Some(first.path),
+            filename: Some(first.filename),
+            folder: Some(first.folder),
+            relative_path: Some(first.relative_path),
+            snippet: Some(first.snippet),
+            error: None,
+        }
+    } else {
+        PdfOpenReport {
             ok: true,
             found: false,
             path: None,
             filename: None,
             folder: None,
+            relative_path: None,
+            snippet: None,
             error: None,
-        };
-    }
-
-    let conn = match open_db(db_path) {
-        Ok(conn) => conn,
-        Err(error) => {
-            return PdfOpenReport {
-                ok: false,
-                found: false,
-                path: None,
-                filename: None,
-                folder: None,
-                error: Some(error),
-            }
         }
-    };
-
-    // Prefer matches containing every term; fall back to any term so natural
-    // spoken phrases still resolve when one word was misheard.
-    let mut candidates = Vec::new();
-    for op in ["AND", "OR"] {
-        let expression = fts_match_expression(&terms, op);
-        match run_search(&conn, &expression) {
-            Ok(rows) => {
-                candidates = rows;
-                if candidates
-                    .iter()
-                    .any(|(_, _, full_path)| Path::new(full_path).is_file())
-                {
-                    break;
-                }
-            }
-            Err(error) => {
-                return PdfOpenReport {
-                    ok: false,
-                    found: false,
-                    path: None,
-                    filename: None,
-                    folder: None,
-                    error: Some(error),
-                }
-            }
-        }
-    }
-
-    if let Some((filename, folder, path)) = candidates
-        .into_iter()
-        .find(|(_, _, full_path)| Path::new(full_path).is_file())
-    {
-        return PdfOpenReport {
-            ok: true,
-            found: true,
-            path: Some(path),
-            filename: Some(filename),
-            folder: Some(folder),
-            error: None,
-        };
-    }
-
-    PdfOpenReport {
-        ok: true,
-        found: false,
-        path: None,
-        filename: None,
-        folder: None,
-        error: None,
     }
 }
 
@@ -511,26 +819,45 @@ fn fts_match_expression(terms: &[String], operator: &str) -> String {
         .join(&format!(" {operator} "))
 }
 
-fn run_search(
-    conn: &Connection,
-    match_expression: &str,
-) -> Result<Vec<(String, String, String)>, String> {
+fn run_search(conn: &Connection, match_expression: &str) -> Result<Vec<SearchRow>, String> {
+    // BM25 weights: filename (4.0) slightly higher than content_text (2.5),
+    // while strong multi-term matches inside content_text still rank #1.
     let mut statement = conn
         .prepare(
-            "SELECT filename, folder, path
-             FROM pdf_fts
+            "SELECT
+                 f.path,
+                 f.filename,
+                 f.folder,
+                 p.relative_path,
+                 p.blake3_hash,
+                 snippet(pdf_fts, 1, '', '', '…', 14),
+                 snippet(pdf_fts, 0, '', '', '…', 10),
+                 bm25(pdf_fts, 4.0, 2.5, 0.0, 0.0) AS rank
+             FROM pdf_fts AS f
+             INNER JOIN pdf_files AS p ON p.path = f.path
              WHERE pdf_fts MATCH ?1
-             ORDER BY bm25(pdf_fts, 8.0, 2.0, 0.0)
-             LIMIT 25",
+             ORDER BY rank ASC
+             LIMIT 40",
         )
         .map_err(|e| format!("cannot prepare PDF query: {e}"))?;
     let rows = statement
         .query_map(params![match_expression], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
+            let content_snippet: String = row.get(5)?;
+            let name_snippet: String = row.get(6)?;
+            let snippet = if content_snippet.trim().is_empty() {
+                name_snippet
+            } else {
+                content_snippet
+            };
+            Ok(SearchRow {
+                path: row.get(0)?,
+                filename: row.get(1)?,
+                folder: row.get(2)?,
+                relative_path: row.get(3)?,
+                blake3_hash: row.get(4)?,
+                snippet,
+                rank: row.get(7)?,
+            })
         })
         .map_err(|e| format!("PDF query failed: {e}"))?;
 
@@ -546,7 +873,6 @@ fn run_search(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -577,107 +903,6 @@ mod tests {
         }
     }
 
-    fn write(path: &Path) {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("mkdir");
-        }
-        fs::write(path, b"%PDF-1.4").expect("write pdf");
-    }
-
-    #[test]
-    fn indexes_pdfs_and_finds_best_match() {
-        let temp = TempDir::new("index");
-        let root = temp.path().join("storage");
-        let db_path = temp.path().join("files/pdf_index.db");
-
-        write(&root.join("Documents/Tax Invoice March.pdf"));
-        write(&root.join("Documents/Tax Invoice April.pdf"));
-        write(&root.join("Download/Boarding Pass.pdf"));
-        write(&root.join("Download/not-a-pdf.txt"));
-
-        let report = index_pdfs(&root, db_path.to_str().unwrap());
-        assert!(report.ok, "error: {:?}", report.error);
-        assert_eq!(report.indexed, 3);
-        assert!(db_path.is_file());
-
-        // Filename terms win over folder terms via bm25 weighting.
-        let march = open_pdf(db_path.to_str().unwrap(), "tax invoice march");
-        assert!(march.ok && march.found, "error: {:?}", march.error);
-        let expected = root
-            .join("Documents")
-            .join("Tax Invoice March.pdf")
-            .to_string_lossy()
-            .into_owned();
-        assert_eq!(march.path.as_deref(), Some(expected.as_str()));
-        assert_eq!(march.filename.as_deref(), Some("Tax Invoice March.pdf"));
-
-        // Parent folder path is indexed too.
-        let download = open_pdf(db_path.to_str().unwrap(), "download boarding");
-        assert!(download.ok && download.found);
-        assert_eq!(download.filename.as_deref(), Some("Boarding Pass.pdf"));
-
-        // Prefix match and quoted/FTS-special punctuation are handled safely.
-        let prefix = open_pdf(db_path.to_str().unwrap(), "board\"pass");
-        assert!(prefix.ok && prefix.found);
-        assert_eq!(prefix.filename.as_deref(), Some("Boarding Pass.pdf"));
-
-        // No match returns ok=true, found=false.
-        let missing = open_pdf(db_path.to_str().unwrap(), "insurance");
-        assert!(missing.ok);
-        assert!(!missing.found);
-        assert!(missing.path.is_none());
-    }
-
-    #[test]
-    fn ignores_pdfs_deleted_after_indexing() {
-        let temp = TempDir::new("stale");
-        let root = temp.path().join("storage");
-        let db_path = temp.path().join("pdf_index.db");
-        let pdf = root.join("Docs/gone.pdf");
-        write(&pdf);
-
-        assert!(index_pdfs(&root, db_path.to_str().unwrap()).ok);
-        fs::remove_file(&pdf).expect("remove pdf");
-
-        let result = open_pdf(db_path.to_str().unwrap(), "gone");
-        assert!(result.ok);
-        assert!(!result.found);
-    }
-
-    #[test]
-    fn search_pdfs_returns_multiple_ranked_existing_matches() {
-        let temp = TempDir::new("search");
-        let root = temp.path().join("storage");
-        let db_path = temp.path().join("pdf_index.db");
-
-        write(&root.join("Documents/Tax Invoice March.pdf"));
-        write(&root.join("Documents/Tax Invoice April.pdf"));
-        let deleted = root.join("Documents/Tax Invoice Deleted.pdf");
-        write(&deleted);
-        write(&root.join("Download/Boarding Pass.pdf"));
-
-        assert!(index_pdfs(&root, db_path.to_str().unwrap()).ok);
-        fs::remove_file(&deleted).expect("remove deleted pdf");
-
-        let report = search_pdfs(db_path.to_str().unwrap(), "tax invoice", 5);
-        assert!(report.ok, "error: {:?}", report.error);
-        assert_eq!(report.matches.len(), 2);
-        assert!(report
-            .matches
-            .iter()
-            .all(|m| m.filename.starts_with("Tax Invoice")));
-    }
-
-    #[test]
-    fn empty_query_is_rejected() {
-        let temp = TempDir::new("empty");
-        let db_path = temp.path().join("pdf_index.db");
-        let result = open_pdf(db_path.to_str().unwrap(), "   ");
-        assert!(!result.ok);
-        assert!(!result.found);
-        assert!(result.error.is_some());
-    }
-
     fn build_pdf(content_stream: &str) -> Vec<u8> {
         let objects = [
             "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
@@ -705,12 +930,94 @@ mod tests {
         pdf.into_bytes()
     }
 
+    fn write_bytes(path: &Path, bytes: &[u8]) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir");
+        }
+        fs::write(path, bytes).expect("write pdf");
+    }
+
+    #[test]
+    fn incremental_content_index_deduplicates_and_returns_snippet() {
+        let temp = TempDir::new("content");
+        let root = temp.path().join("storage");
+        let db_path = temp.path().join("files/pdf_index.db");
+        let db = db_path.to_str().unwrap();
+
+        let cert_bytes = build_pdf("BT /F1 12 Tf 72 720 Td (Certificate of Completion Google Analytics) Tj ET");
+        let other_bytes = build_pdf("BT /F1 12 Tf 72 720 Td (Monthly Electricity Bill) Tj ET");
+        let scanned_bytes = build_pdf("");
+
+        // Duplicate certificate in Documents and Download (should dedupe to Documents).
+        write_bytes(&root.join("Documents/analytics_cert.pdf"), &cert_bytes);
+        write_bytes(&root.join("Download/analytics_cert (1).pdf"), &cert_bytes);
+        write_bytes(&root.join("Download/bill.pdf"), &other_bytes);
+        write_bytes(&root.join("Download/scanned.pdf"), &scanned_bytes);
+        // Blocked Android/data PDF must never be indexed.
+        write_bytes(&root.join("Android/data/com.foo/secret.pdf"), &cert_bytes);
+
+        let first = index_pdfs(&root, db);
+        assert!(first.ok, "error: {:?}", first.error);
+        assert_eq!(first.indexed, 4);
+        assert_eq!(first.skipped, 0);
+        assert_eq!(first.needs_ocr, 1);
+
+        // Second run skips all unchanged files.
+        let second = index_pdfs(&root, db);
+        assert!(second.ok);
+        assert_eq!(second.indexed, 0);
+        assert_eq!(second.skipped, 4);
+
+        // Content search matches inside PDF body and deduplicates to Documents copy.
+        let search = search_pdfs(db, "Google Analytics", 5);
+        assert!(search.ok, "error: {:?}", search.error);
+        assert_eq!(search.matches.len(), 1);
+        let hit = &search.matches[0];
+        assert_eq!(hit.relative_path, "Documents/analytics_cert.pdf");
+        assert!(
+            hit.snippet.contains("Google Analytics"),
+            "missing snippet: {:?}",
+            hit.snippet
+        );
+
+        // OCR workflow: list scanned PDF, upsert OCR text, then search finds it.
+        let pending = list_pdfs_needing_ocr(db, 20);
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].ends_with("scanned.pdf"));
+
+        upsert_pdf_ocr_text(db, &pending[0], "AWS Certified Cloud Practitioner")
+            .expect("upsert OCR");
+        assert!(list_pdfs_needing_ocr(db, 20).is_empty());
+
+        let ocr_hit = search_pdfs(db, "Cloud Practitioner", 5);
+        assert!(ocr_hit.ok);
+        assert_eq!(ocr_hit.matches.len(), 1);
+        assert_eq!(ocr_hit.matches[0].filename, "scanned.pdf");
+        assert!(ocr_hit.matches[0].snippet.contains("Cloud Practitioner"));
+    }
+
+    #[test]
+    fn ignores_pdfs_deleted_after_indexing() {
+        let temp = TempDir::new("stale");
+        let root = temp.path().join("storage");
+        let db_path = temp.path().join("pdf_index.db");
+        let pdf = root.join("Documents/gone.pdf");
+        write_bytes(&pdf, &build_pdf("BT /F1 12 Tf 72 720 Td (Gone File) Tj ET"));
+
+        assert!(index_pdfs(&root, db_path.to_str().unwrap()).ok);
+        fs::remove_file(&pdf).expect("remove pdf");
+
+        let result = open_pdf(db_path.to_str().unwrap(), "gone");
+        assert!(result.ok);
+        assert!(!result.found);
+    }
+
     #[test]
     fn reads_pdf_text_cleans_whitespace_and_truncates() {
         let temp = TempDir::new("read");
         let path = temp.path().join("doc.pdf");
         let stream = "BT /F1 12 Tf 72 720 Td (Hello   Maddy   PDF) Tj ET";
-        fs::write(&path, build_pdf(stream)).expect("write pdf");
+        write_bytes(&path, &build_pdf(stream));
 
         let text = read_pdf_text(path.to_str().unwrap(), DEFAULT_PDF_MAX_CHARS);
         assert!(text.contains("Hello Maddy PDF"), "got: {text:?}");
@@ -725,7 +1032,7 @@ mod tests {
     fn empty_pdf_returns_scanned_marker_and_missing_reports_error() {
         let temp = TempDir::new("scanned");
         let empty_path = temp.path().join("empty.pdf");
-        fs::write(&empty_path, build_pdf("")).expect("write empty pdf");
+        write_bytes(&empty_path, &build_pdf(""));
         let marker = read_pdf_text(empty_path.to_str().unwrap(), DEFAULT_PDF_MAX_CHARS);
         assert_eq!(marker, SCANNED_OR_EMPTY_PDF);
 

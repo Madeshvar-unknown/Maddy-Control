@@ -110,6 +110,8 @@ object NeedleRouter {
         val path: String? = null,
         val filename: String? = null,
         val folder: String? = null,
+        val relativePath: String? = null,
+        val snippet: String? = null,
         val error: String? = null,
     )
 
@@ -117,6 +119,9 @@ object NeedleRouter {
         val path: String,
         val filename: String,
         val folder: String,
+        val relativePath: String = "",
+        val snippet: String = "",
+        val blake3Hash: String = "",
     )
 
     data class PdfSearchResult(
@@ -150,6 +155,8 @@ object NeedleRouter {
     private external fun nativeOpenPdf(dbPath: String, query: String): String
     private external fun nativeSearchPdfs(dbPath: String, query: String): String
     private external fun nativeReadPdfText(path: String): String
+    private external fun nativeListPdfsNeedingOcr(dbPath: String, limit: Int): String
+    private external fun nativeUpsertPdfOcrText(dbPath: String, path: String, ocrText: String): String
 
     fun getModelFile(context: Context): File = File(context.applicationContext.filesDir, MODEL_ASSET)
 
@@ -272,6 +279,28 @@ object NeedleRouter {
                 )
             }
         return parsePdfSearchResult(raw, query)
+    }
+
+    /** Lists up to [limit] indexed PDF paths currently flagged with `needs_ocr = 1`. */
+    fun listPdfsNeedingOcr(context: Context, limit: Int = 20): List<String> {
+        if (!nativeLoaded) return emptyList()
+        val dbPath = getPdfIndexFile(context).absolutePath
+        val raw = runCatching { nativeListPdfsNeedingOcr(dbPath, limit) }.getOrNull() ?: return emptyList()
+        val array = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        return buildList {
+            for (index in 0 until array.length()) {
+                val path = array.optString(index).trim()
+                if (path.isNotEmpty()) add(path)
+            }
+        }
+    }
+
+    /** Saves offline OCR text for [path], updates FTS5, and clears `needs_ocr`. */
+    fun upsertPdfOcrText(context: Context, path: String, ocrText: String): Boolean {
+        if (!nativeLoaded) return false
+        val dbPath = getPdfIndexFile(context).absolutePath
+        val raw = runCatching { nativeUpsertPdfOcrText(dbPath, path, ocrText) }.getOrNull() ?: return false
+        return runCatching { JSONObject(raw).optBoolean("ok", false) }.getOrDefault(false)
     }
 
     /** Extracts cleaned plain text from [path] using the Rust `pdf-extract` core. */
@@ -634,6 +663,8 @@ object NeedleRouter {
             path = json.nullableString("path"),
             filename = json.nullableString("filename"),
             folder = json.nullableString("folder"),
+            relativePath = json.nullableString("relative_path"),
+            snippet = json.nullableString("snippet"),
             error = json.nullableString("error"),
         )
     }
@@ -657,6 +688,9 @@ object NeedleRouter {
                         path = path,
                         filename = item.optString("filename").ifBlank { File(path).name },
                         folder = item.optString("folder"),
+                        relativePath = item.optString("relative_path"),
+                        snippet = item.optString("snippet"),
+                        blake3Hash = item.optString("blake3_hash"),
                     ),
                 )
             }

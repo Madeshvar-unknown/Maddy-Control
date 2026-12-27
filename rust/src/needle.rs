@@ -18,6 +18,8 @@ pub const ALLOWED_TOOLS: &[&str] = &[
     "set_wifi",
     "set_bluetooth",
     "open_settings",
+    "find_duplicates",
+    "search_pdfs",
     "wake_maddy_agent",
 ];
 
@@ -26,7 +28,8 @@ pub const ALLOWED_SETTINGS_SECTIONS: &[&str] = &["developer", "usb_debugging"];
 #[cfg(target_os = "android")]
 const SYSTEM_PROMPT: &str = "You are MaddyControl's fast on-device device-reflex router on Android. \
 Pick the single best matching device tool for the user's command. \
-For file organization, finding duplicate files, searching or reading PDFs, research, or general conversation, call wake_maddy_agent with the user's request. \
+Use find_duplicates for duplicate scans and search_pdfs to find, locate, pull up, or share PDFs/certificates. \
+Use wake_maddy_agent only for organizing files, summarizing/reading PDF contents, research, or general chat. \
 Keep argument values faithful to what the user said.";
 
 #[cfg(target_os = "android")]
@@ -106,8 +109,45 @@ pub fn tool_schemas_json() -> &'static str {
     }
   },
   {
+    "name": "find_duplicates",
+    "description": "Find, scan, check, locate, or detect duplicate files across user folders or in a specific folder.",
+    "triggers": ["(?i)\\b(duplicate|duplicates|dupes|same files)\\b"],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "folder": {
+          "type": "string",
+          "description": "Folder to scan (e.g. Downloads, Documents, Pictures, WhatsApp) or 'all' for all user folders.",
+          "default": "all"
+        }
+      },
+      "required": []
+    }
+  },
+  {
+    "name": "search_pdfs",
+    "description": "Find, search, locate, get, pull up, look up, or share a PDF document or certificate by filename or content.",
+    "triggers": ["(?i)\\b(pdf|pdfs|certificate|certificates|resume|invoice|receipt)\\b(?!.*\\b(summarize|summarise|summary|explain|read)\\b)"],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Keywords from the PDF filename or content."
+        },
+        "action": {
+          "type": "string",
+          "enum": ["find", "share"],
+          "description": "Use 'share' when the user asks to share or send the PDF; otherwise 'find'.",
+          "default": "find"
+        }
+      },
+      "required": ["query"]
+    }
+  },
+  {
     "name": "wake_maddy_agent",
-    "description": "Wake Maddy for file organization, finding duplicate files, searching or reading PDFs, research, or general conversation.",
+    "description": "Wake Maddy for organizing files, summarizing or reading PDFs, research, or general conversation.",
     "parameters": {
       "type": "object",
       "properties": {
@@ -284,6 +324,28 @@ fn normalize_tool_call(raw: &Value) -> Option<ToolCall> {
                     _ => return None,
                 };
                 map.insert("state".to_string(), Value::String(normalized.to_string()));
+            }
+            "find_duplicates" => {
+                let missing_folder = map
+                    .get("folder")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().is_empty())
+                    .unwrap_or(true);
+                if missing_folder {
+                    map.insert("folder".to_string(), Value::String("all".to_string()));
+                }
+            }
+            "search_pdfs" => {
+                let raw_action = map
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_lowercase())
+                    .unwrap_or_default();
+                let normalized = match raw_action.as_str() {
+                    "share" | "send" | "export" => "share",
+                    _ => "find",
+                };
+                map.insert("action".to_string(), Value::String(normalized.to_string()));
             }
             _ => {}
         }
@@ -704,7 +766,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_schema_declares_five_tools_and_constraints() {
+    fn tool_schema_declares_seven_tools_and_constraints() {
         let parsed: Value = serde_json::from_str(tool_schemas_json()).expect("valid tool JSON");
         let tools = parsed.as_array().expect("tool list");
         let names: Vec<&str> = tools
@@ -712,8 +774,9 @@ mod tests {
             .filter_map(|t| t.get("name").and_then(Value::as_str))
             .collect();
         assert_eq!(names, ALLOWED_TOOLS);
-        assert_eq!(names.len(), 5);
-        assert!(!names.contains(&"find_duplicates"));
+        assert_eq!(names.len(), 7);
+        assert!(names.contains(&"find_duplicates"));
+        assert!(names.contains(&"search_pdfs"));
         assert!(!names.contains(&"organize_files"));
         assert!(!names.contains(&"open_pdf"));
         assert!(!names.contains(&"wake_maddy_chat"));
@@ -766,16 +829,29 @@ mod tests {
             );
         }
 
+        let dups = tools
+            .iter()
+            .find(|t| t["name"] == "find_duplicates")
+            .expect("find_duplicates schema");
+        assert_eq!(dups["parameters"]["properties"]["folder"]["default"], "all");
+
+        let pdfs = tools
+            .iter()
+            .find(|t| t["name"] == "search_pdfs")
+            .expect("search_pdfs schema");
+        assert_eq!(pdfs["parameters"]["required"], json!(["query"]));
+        assert_eq!(
+            pdfs["parameters"]["properties"]["action"]["enum"],
+            json!(["find", "share"])
+        );
+        assert_eq!(pdfs["parameters"]["properties"]["action"]["default"], "find");
+
         let agent = tools
             .iter()
             .find(|t| t["name"] == "wake_maddy_agent")
             .expect("wake_maddy_agent schema");
-        assert_eq!(
-            agent["description"],
-            "Wake Maddy for file organization, finding duplicate files, searching or reading PDFs, research, or general conversation."
-        );
         assert_eq!(agent["parameters"]["required"], json!(["prompt"]));
-  }
+    }
 
     #[test]
     fn confidence_gating_thresholds_are_exact() {
@@ -877,9 +953,8 @@ mod tests {
     }
 
     #[test]
-    fn file_tools_are_detached_from_needle3() {
+    fn heavy_file_tools_stay_detached_while_reflex_tools_route_directly() {
         for raw in [
-            r#"{"type":"call","success":true,"function_calls":[{"name":"find_duplicates","arguments":{"folder":"Downloads"}}],"confidence":0.9}"#,
             r#"{"type":"call","success":true,"function_calls":[{"name":"organize_files","arguments":{"folder":"Downloads"}}],"confidence":0.9}"#,
             r#"{"type":"call","success":true,"function_calls":[{"name":"open_pdf","arguments":{"query":"invoice"}}],"confidence":0.9}"#,
         ] {
@@ -893,6 +968,21 @@ mod tests {
             assert_eq!(routed.tool_calls[0].name, WAKE_AGENT_TOOL);
             assert_eq!(routed.tool_calls[0].arguments["prompt"], "file request");
         }
+
+        let dups = parse_completion_envelope(
+            r#"{"type":"call","success":true,"function_calls":[{"name":"find_duplicates","arguments":{}}],"confidence":0.88}"#,
+        );
+        assert_eq!(dups.decision, GateDecision::Execute);
+        assert_eq!(dups.tool_calls[0].name, "find_duplicates");
+        assert_eq!(dups.tool_calls[0].arguments["folder"], "all");
+
+        let pdf_share = parse_completion_envelope(
+            r#"{"type":"call","success":true,"function_calls":[{"name":"search_pdfs","arguments":{"query":"analytics certificate","action":"send"}}],"confidence":0.91}"#,
+        );
+        assert_eq!(pdf_share.decision, GateDecision::Execute);
+        assert_eq!(pdf_share.tool_calls[0].name, "search_pdfs");
+        assert_eq!(pdf_share.tool_calls[0].arguments["query"], "analytics certificate");
+        assert_eq!(pdf_share.tool_calls[0].arguments["action"], "share");
     }
 
     #[test]

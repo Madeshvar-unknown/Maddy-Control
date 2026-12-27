@@ -145,6 +145,8 @@ class MainActivity : Activity() {
         val message: String? = null,
         val toast: String? = null,
         val duplicateScan: NeedleRouter.DuplicateScan? = null,
+        val pdfQuery: String? = null,
+        val pdfMatches: List<NeedleRouter.PdfMatch> = emptyList(),
         val deferWakeFinish: Boolean = false,
     )
 
@@ -200,6 +202,9 @@ class MainActivity : Activity() {
         val granted = hasStorageAccess()
         if (granted && !storageAccessGranted) {
             log("All files access granted.")
+            PdfOcrIndexer.scheduleIndexAndOcr(this) { indexed, ocr ->
+                main.post { log("PDF index ready ($indexed updated, $ocr OCR)") }
+            }
         }
         storageAccessGranted = granted
         if (pendingAutoListen) {
@@ -1068,13 +1073,27 @@ class MainActivity : Activity() {
                 textSize = 13f
                 setTypeface(typeface, Typeface.BOLD)
             })
-            val folderDisplay = match.folder.removePrefix(STORAGE_ROOT_PREFIX)
+            val folderDisplay = match.relativePath
+                .takeIf { it.isNotBlank() }
+                ?.let { File(it).parent?.replace('\\', '/') }
+                ?.takeIf { it.isNotBlank() }
+                ?: match.folder.removePrefix(STORAGE_ROOT_PREFIX)
             if (folderDisplay.isNotBlank()) {
                 chip.addView(TextView(this).apply {
                     text = folderDisplay
                     setTextColor(getColor(R.color.text_secondary))
                     textSize = 11f
-                    setPadding(0, dp(1), 0, dp(6))
+                    typeface = Typeface.MONOSPACE
+                    setPadding(0, dp(1), 0, dp(2))
+                })
+            }
+            if (match.snippet.isNotBlank()) {
+                chip.addView(TextView(this).apply {
+                    text = match.snippet
+                    setTextColor(getColor(R.color.text_secondary))
+                    textSize = 11.5f
+                    setTypeface(typeface, Typeface.ITALIC)
+                    setPadding(0, dp(2), 0, dp(6))
                 })
             }
 
@@ -1096,6 +1115,20 @@ class MainActivity : Activity() {
                     }
                 }
             }
+            val shareBtn = pillButton("Share", getColor(R.color.text_primary)).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { marginEnd = dp(6) }
+                setOnClickListener {
+                    worker.execute {
+                        val report = actions.sharePdf(match.path)
+                        main.post {
+                            finishWithReply(Outcome(log = report.log, message = report.message))
+                        }
+                    }
+                }
+            }
             val summarizeBtn = pillButton("Summarize", getColor(R.color.accent)).apply {
                 setOnClickListener {
                     selectTab(chat = true)
@@ -1106,6 +1139,7 @@ class MainActivity : Activity() {
                 }
             }
             buttons.addView(openBtn)
+            buttons.addView(shareBtn)
             buttons.addView(summarizeBtn)
             chip.addView(buttons)
             card.addView(chip)
@@ -1125,6 +1159,11 @@ class MainActivity : Activity() {
             main.post {
                 if (result.ok) {
                     showModelStatus(ready = true, label = "Needle 3 · READY")
+                    if (hasStorageAccess()) {
+                        PdfOcrIndexer.scheduleIndexAndOcr(this) { indexed, ocr ->
+                            main.post { log("PDF index ready ($indexed updated, $ocr OCR)") }
+                        }
+                    }
                 } else {
                     val detail = result.error ?: "unavailable"
                     showModelStatus(ready = false, label = "Needle 3 · OFFLINE")
@@ -1790,6 +1829,37 @@ class MainActivity : Activity() {
                     message = result.message,
                 )
             }
+            "find_duplicates" -> {
+                val folder = call.arguments.optString("folder", "all").trim().ifBlank { "all" }
+                val search = actions.findDuplicates(folder)
+                Outcome(
+                    log = "${call.name}($folder) [$scoreText] -> ${search.report.log}",
+                    message = search.report.message,
+                    duplicateScan = search.scan,
+                )
+            }
+            "search_pdfs" -> {
+                val query = call.arguments.optString("query").trim()
+                val action = call.arguments.optString("action", "find").trim().lowercase(Locale.US)
+                val search = actions.searchPdfs(query)
+                if (action == "share" && search.matches.isNotEmpty()) {
+                    val top = search.matches.first()
+                    val shareReport = actions.sharePdf(top.path)
+                    Outcome(
+                        log = "${call.name}($query, action=share) [$scoreText] -> ${shareReport.log}",
+                        message = shareReport.message,
+                        pdfQuery = query,
+                        pdfMatches = search.matches,
+                    )
+                } else {
+                    Outcome(
+                        log = "${call.name}($query, action=$action) [$scoreText] -> ${search.report.log}",
+                        message = search.report.message,
+                        pdfQuery = query,
+                        pdfMatches = search.matches,
+                    )
+                }
+            }
             "wake_maddy_agent" -> {
                 val prompt = call.arguments.optString("prompt").trim()
                 main.post {
@@ -1820,7 +1890,10 @@ class MainActivity : Activity() {
         }
         val scan = outcome.duplicateScan
         if (scan != null && scan.ok && scan.groups.isNotEmpty()) {
-            showDuplicatePreview(scan)
+            addDuplicateCard(scan)
+        }
+        if (outcome.pdfMatches.isNotEmpty()) {
+            addPdfMatchCard(outcome.pdfQuery.orEmpty(), outcome.pdfMatches)
         }
         if (wakeSessionActive && !outcome.deferWakeFinish) {
             if (voiceReplyOn && spoke) {

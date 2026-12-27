@@ -139,3 +139,31 @@ pub extern "system" fn Java_com_maddy_control_NeedleRouter_nativeSearchPdfs(
     let query = read_jstring(&mut env, &query);
     to_jstring(&env, &pdf::search_pdfs_json(&db_path, &query))
 }
+
+/// `NeedleRouter.nativeListPdfsNeedingOcr(dbPath: String, limit: Int): String`
+#[no_mangle]
+pub extern "system" fn Java_com_maddy_control_NeedleRouter_nativeListPdfsNeedingOcr(
+    mut env: JNIEnv<'_>,
+    _router: JObject<'_>,
+    db_path: JString<'_>,
+    limit: jni::sys::jint,
+) -> jstring {
+    let db_path = read_jstring(&mut env, &db_path);
+    let cap = if limit > 0 { limit as usize } else { 20 };
+    to_jstring(&env, &pdf::list_pdfs_needing_ocr_json(&db_path, cap))
+}
+
+/// `NeedleRouter.nativeUpsertPdfOcrText(dbPath: String, path: String, ocrText: String): String`
+#[no_mangle]
+pub extern "system" fn Java_com_maddy_control_NeedleRouter_nativeUpsertPdfOcrText(
+    mut env: JNIEnv<'_>,
+    _router: JObject<'_>,
+    db_path: JString<'_>,
+    path: JString<'_>,
+    ocr_text: JString<'_>,
+) -> jstring {
+    let db_path = read_jstring(&mut env, &db_path);
+    let path = read_jstring(&mut env, &path);
+    let ocr_text = read_jstring(&mut env, &ocr_text);
+    to_jstring(&env, &pdf::upsert_pdf_ocr_text_json(&db_path, &path, &ocr_text))
+}

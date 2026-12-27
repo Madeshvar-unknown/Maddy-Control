@@ -67,8 +67,11 @@ android {
 }
 
 dependencies {
-    // FileProvider for opening indexed PDFs through content:// URIs.
+    // FileProvider for opening and sharing indexed PDFs through content:// URIs.
     implementation("androidx.core:core:1.15.0")
+
+    // Bundled offline Latin OCR for scanned / image-only PDF certificates.
+    implementation("com.google.mlkit:text-recognition:16.0.1")
 
     // Offline "Hey Maddy" wake word (openWakeWord ONNX models, arm64-v8a native runtime).
     // Models live in app/src/main/assets/ (melspectrogram.onnx, embedding_model.onnx, and
