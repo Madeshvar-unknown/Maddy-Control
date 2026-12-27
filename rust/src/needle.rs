@@ -126,8 +126,8 @@ pub fn tool_schemas_json() -> &'static str {
   },
   {
     "name": "search_pdfs",
-    "description": "Find, search, locate, get, pull up, look up, or share a PDF document or certificate by filename or content.",
-    "triggers": ["(?i)\\b(pdf|pdfs|certificate|certificates|resume|invoice|receipt)\\b(?!.*\\b(summarize|summarise|summary|explain|read)\\b)"],
+    "description": "Find, bring, give, get, show, or share any PDF, certificate, resume, marksheet, or document on the phone.",
+    "triggers": ["(?i)\\b(pdf|pdfs|certificate|certificates|cert|document|documents|doc|resume|cv|marksheet|hall ticket|admit card|id card|aadhaar|pan|invoice|receipt|bill|syllabus|notes)\\b(?!.*\\b(summarize|summarise|summary|explain)\\b)"],
     "parameters": {
       "type": "object",
       "properties": {

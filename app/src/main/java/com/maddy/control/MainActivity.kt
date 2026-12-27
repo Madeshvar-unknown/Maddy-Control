@@ -70,6 +70,7 @@ class MainActivity : Activity() {
     private lateinit var chatContainer: LinearLayout
     private lateinit var logView: TextView
     private lateinit var speedTelemetryText: TextView
+    private lateinit var pdfStatsText: TextView
     private lateinit var debugPanel: LinearLayout
     private lateinit var debugHeader: TextView
     private lateinit var voiceChip: TextView
@@ -202,9 +203,7 @@ class MainActivity : Activity() {
         val granted = hasStorageAccess()
         if (granted && !storageAccessGranted) {
             log("All files access granted.")
-            PdfOcrIndexer.scheduleIndexAndOcr(this) { indexed, ocr ->
-                main.post { log("PDF index ready ($indexed updated, $ocr OCR)") }
-            }
+            triggerPdfIndexAndRefreshStats()
         }
         storageAccessGranted = granted
         if (pendingAutoListen) {
@@ -531,7 +530,25 @@ class MainActivity : Activity() {
                 promptForStorageAccessIfNeeded()
             }
         })
+        content.addView(actionButton("Re-index PDFs") {
+            if (!hasStorageAccess()) {
+                promptForStorageAccessIfNeeded()
+            } else {
+                pdfStatsText.text = "PDFs indexed: … | OCR pending: … (scanning)"
+                log("Re-indexing PDFs and running offline OCR…")
+                triggerPdfIndexAndRefreshStats()
+            }
+        })
         content.addView(actionButton("Needle 3 Model Status") { reportModelStatus() })
+
+        pdfStatsText = TextView(this).apply {
+            text = "PDFs indexed: — | OCR pending: —"
+            setTextColor(getColor(R.color.text_secondary))
+            typeface = Typeface.MONOSPACE
+            textSize = 11f
+            setPadding(dp(4), dp(4), dp(4), dp(2))
+        }
+        content.addView(pdfStatsText)
 
         speedTelemetryText = TextView(this).apply {
             text = "2B Speed · TTFT: — ms · — tok/s"
@@ -553,6 +570,30 @@ class MainActivity : Activity() {
     private fun setDebugExpanded(expanded: Boolean) {
         debugPanel.visibility = if (expanded) View.VISIBLE else View.GONE
         debugHeader.text = "${if (expanded) DEBUG_EXPANDED else DEBUG_COLLAPSED}  Debug & Quick Actions"
+        if (expanded) refreshPdfStats()
+    }
+
+    private fun refreshPdfStats() {
+        worker.execute {
+            val stats = NeedleRouter.getPdfIndexStats(this)
+            main.post {
+                if (!::pdfStatsText.isInitialized) return@post
+                pdfStatsText.text = if (stats.ok) {
+                    "PDFs indexed: ${stats.total} | OCR pending: ${stats.ocrPending}"
+                } else {
+                    "PDFs indexed: — | OCR pending: — (${stats.error ?: "unavailable"})"
+                }
+            }
+        }
+    }
+
+    private fun triggerPdfIndexAndRefreshStats() {
+        PdfOcrIndexer.scheduleIndexAndOcr(this) { indexed, ocr ->
+            main.post {
+                log("PDF index ready ($indexed updated, $ocr OCR)")
+                refreshPdfStats()
+            }
+        }
     }
 
     private fun actionButton(label: String, onClick: () -> Unit): Button =
@@ -1160,9 +1201,7 @@ class MainActivity : Activity() {
                 if (result.ok) {
                     showModelStatus(ready = true, label = "Needle 3 · READY")
                     if (hasStorageAccess()) {
-                        PdfOcrIndexer.scheduleIndexAndOcr(this) { indexed, ocr ->
-                            main.post { log("PDF index ready ($indexed updated, $ocr OCR)") }
-                        }
+                        triggerPdfIndexAndRefreshStats()
                     }
                 } else {
                     val detail = result.error ?: "unavailable"
@@ -1668,6 +1707,13 @@ class MainActivity : Activity() {
         }
 
         worker.execute {
+            // Fast deterministic document pre-router runs BEFORE Needle 3 so
+            // certificate/resume/PDF requests execute immediately without waking 2B.
+            NeedleRouter.matchDocumentPreRoute(text)?.let { preRouted ->
+                main.post { handleRouteResult(preRouted) }
+                return@execute
+            }
+
             if (!NeedleRouter.isReady()) {
                 val init = NeedleRouter.ensureInitialized(this)
                 main.post {

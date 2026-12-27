@@ -140,6 +140,17 @@ pub extern "system" fn Java_com_maddy_control_NeedleRouter_nativeSearchPdfs(
     to_jstring(&env, &pdf::search_pdfs_json(&db_path, &query))
 }
 
+/// `NeedleRouter.nativePdfIndexStats(dbPath: String): String`
+#[no_mangle]
+pub extern "system" fn Java_com_maddy_control_NeedleRouter_nativePdfIndexStats(
+    mut env: JNIEnv<'_>,
+    _router: JObject<'_>,
+    db_path: JString<'_>,
+) -> jstring {
+    let db_path = read_jstring(&mut env, &db_path);
+    to_jstring(&env, &pdf::pdf_index_stats_json(&db_path))
+}
+
 /// `NeedleRouter.nativeListPdfsNeedingOcr(dbPath: String, limit: Int): String`
 #[no_mangle]
 pub extern "system" fn Java_com_maddy_control_NeedleRouter_nativeListPdfsNeedingOcr(

@@ -30,6 +30,21 @@ object NeedleRouter {
     const val SCANNED_OR_EMPTY_PDF = "SCANNED_OR_EMPTY_PDF"
     const val PDF_READ_ERROR_PREFIX = "PDF_READ_ERROR:"
 
+    private val DOC_TRIGGER_REGEX = Regex(
+        "\\b(certificate|certificates|cert|pdf|pdfs|document|documents|doc|docs|resume|cv|marksheet|hall\\s+ticket|admit\\s+card|id\\s+card|aadhaar|pan|invoice|receipt|bill|syllabus|notes)\\b",
+        RegexOption.IGNORE_CASE,
+    )
+    private val DOC_EXCLUDE_REGEX = Regex(
+        "\\b(summarize|summarise|summary|explain|organize|organise|sort|duplicate|duplicates|dupes)\\b",
+        RegexOption.IGNORE_CASE,
+    )
+    private val DOC_SHARE_REGEX = Regex("\\b(share|send)\\b", RegexOption.IGNORE_CASE)
+    private val DOC_FILLER_WORDS = setOf(
+        "give", "bring", "get", "find", "show", "open", "share", "send", "fetch",
+        "me", "my", "the", "a", "an", "please", "hey", "maddy",
+        "file", "files", "copy", "of", "for",
+    )
+
     enum class GateDecision {
         EXECUTE,
         CONFIRM,
@@ -131,6 +146,13 @@ object NeedleRouter {
         val error: String? = null,
     )
 
+    data class PdfIndexStats(
+        val ok: Boolean,
+        val total: Int,
+        val ocrPending: Int,
+        val error: String? = null,
+    )
+
     private val nativeLoadError: String?
     private val nativeLoaded: Boolean
 
@@ -157,6 +179,7 @@ object NeedleRouter {
     private external fun nativeReadPdfText(path: String): String
     private external fun nativeListPdfsNeedingOcr(dbPath: String, limit: Int): String
     private external fun nativeUpsertPdfOcrText(dbPath: String, path: String, ocrText: String): String
+    private external fun nativePdfIndexStats(dbPath: String): String
 
     fun getModelFile(context: Context): File = File(context.applicationContext.filesDir, MODEL_ASSET)
 
@@ -303,6 +326,65 @@ object NeedleRouter {
         return runCatching { JSONObject(raw).optBoolean("ok", false) }.getOrDefault(false)
     }
 
+    /** Returns total indexed PDFs and how many are still pending offline OCR. */
+    fun getPdfIndexStats(context: Context): PdfIndexStats {
+        if (!nativeLoaded) {
+            return PdfIndexStats(
+                ok = false,
+                total = 0,
+                ocrPending = 0,
+                error = nativeLoadError ?: "libmaddy_core.so is not loaded.",
+            )
+        }
+        val dbPath = getPdfIndexFile(context).absolutePath
+        val raw = runCatching { nativePdfIndexStats(dbPath) }.getOrNull()
+            ?: return PdfIndexStats(ok = false, total = 0, ocrPending = 0, error = "Stats call failed.")
+        val json = runCatching { JSONObject(raw) }.getOrNull()
+            ?: return PdfIndexStats(ok = false, total = 0, ocrPending = 0, error = "Invalid stats JSON.")
+        return PdfIndexStats(
+            ok = json.optBoolean("ok", false),
+            total = json.optInt("total", 0),
+            ocrPending = json.optInt("ocr_pending", 0),
+            error = json.nullableString("error"),
+        )
+    }
+
+    /**
+     * Fast deterministic pre-router for natural document/certificate requests.
+     * Runs before `Needle 3` so queries like "give me Java compilation certificate"
+     * or "share my resume" route directly to `search_pdfs` and never wake the 2B model.
+     */
+    fun matchDocumentPreRoute(command: String): RouteResult? {
+        val text = command.trim()
+        if (text.isEmpty()) return null
+        if (DOC_EXCLUDE_REGEX.containsMatchIn(text)) return null
+        if (!DOC_TRIGGER_REGEX.containsMatchIn(text)) return null
+
+        val action = if (DOC_SHARE_REGEX.containsMatchIn(text)) "share" else "find"
+        val cleaned = text
+            .replace(Regex("[^\\p{L}\\p{N}\\s-]"), " ")
+            .split(Regex("\\s+"))
+            .filter { token ->
+                token.isNotBlank() && token.lowercase() !in DOC_FILLER_WORDS
+            }
+            .joinToString(" ")
+            .trim()
+            .ifBlank { text }
+
+        val args = JSONObject()
+            .put("query", cleaned)
+            .put("action", action)
+        return RouteResult(
+            success = true,
+            confidence = 1.0,
+            decision = GateDecision.EXECUTE,
+            toolCalls = listOf(ToolCall(name = "search_pdfs", arguments = args)),
+            suppressedCalls = emptyList(),
+            reasoning = "Deterministic document pre-router ($action)",
+            rawJson = "",
+        )
+    }
+
     /** Extracts cleaned plain text from [path] using the Rust `pdf-extract` core. */
     fun readPdfText(path: String): String {
         if (!nativeLoaded) {
@@ -379,6 +461,7 @@ object NeedleRouter {
                 rawJson = "",
             )
         }
+        matchDocumentPreRoute(text)?.let { return it }
         if (!nativeLoaded) {
             return fallbackToAgent(
                 text,

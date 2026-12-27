@@ -29,7 +29,13 @@ const INDEX_MAX_PAGES: usize = 3;
 pub const OCR_MIN_CHARS: usize = 20;
 
 /// Bump when the SQLite table/FTS5 schema changes so old DBs rebuild cleanly.
-const SCHEMA_VERSION: &str = "2";
+const SCHEMA_VERSION: &str = "3";
+
+/// Stop words stripped from spoken PDF queries before FTS5 matching.
+const QUERY_STOP_WORDS: &[&str] = &[
+    "give", "bring", "get", "find", "show", "open", "share", "send", "fetch", "me", "my", "the",
+    "a", "an", "please", "hey", "maddy", "file", "files", "copy", "of", "for", "pdf", "pdfs",
+];
 
 /// Marker returned for image-only / scanned PDFs with no extractable text.
 pub const SCANNED_OR_EMPTY_PDF: &str = "SCANNED_OR_EMPTY_PDF";
@@ -93,6 +99,15 @@ struct UpsertOcrReport {
     error: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct PdfIndexStats {
+    pub ok: bool,
+    pub total: usize,
+    pub ocr_pending: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// JNI bridge entrypoint: incrementally indexes PDFs in allowed user folders.
 pub fn index_pdfs_json(db_path: &str) -> String {
     let report = index_pdfs(Path::new(STORAGE_ROOT), db_path);
@@ -105,10 +120,16 @@ pub fn open_pdf_json(db_path: &str, query: &str) -> String {
     serialize_or_error(&report)
 }
 
-/// JNI bridge entrypoint: returns up to 10 deduplicated ranked PDF matches with snippets.
+/// JNI bridge entrypoint: returns up to 5 deduplicated ranked PDF matches with snippets.
 pub fn search_pdfs_json(db_path: &str, query: &str) -> String {
-    let report = search_pdfs(db_path, query, 10);
+    let report = search_pdfs(db_path, query, 5);
     serialize_or_error(&report)
+}
+
+/// JNI bridge entrypoint: returns total indexed PDF count and pending OCR count.
+pub fn pdf_index_stats_json(db_path: &str) -> String {
+    let stats = pdf_index_stats(db_path);
+    serialize_or_error(&stats)
 }
 
 /// JNI bridge entrypoint: returns a JSON array of PDF paths where `needs_ocr = 1`.
@@ -280,9 +301,9 @@ fn open_db(db_path: &str) -> Result<Connection, String> {
                  content_text,
                  path UNINDEXED,
                  folder UNINDEXED,
-                 tokenize = 'unicode61 remove_diacritics 2'
+                 tokenize = 'porter unicode61 remove_diacritics 2'
              );
-             INSERT INTO pdf_meta(key, value) VALUES ('schema_version', '2')
+             INSERT INTO pdf_meta(key, value) VALUES ('schema_version', '3')
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
         )
         .map_err(|e| format!("cannot migrate PDF index schema: {e}"))?;
@@ -545,6 +566,37 @@ pub fn index_pdfs(root: &Path, db_path: &str) -> PdfIndexReport {
     }
 }
 
+/// Returns total indexed PDFs and how many still have `needs_ocr = 1`.
+pub fn pdf_index_stats(db_path: &str) -> PdfIndexStats {
+    let conn = match open_db(db_path) {
+        Ok(c) => c,
+        Err(error) => {
+            return PdfIndexStats {
+                ok: false,
+                total: 0,
+                ocr_pending: 0,
+                error: Some(error),
+            }
+        }
+    };
+    let total: i64 = conn
+        .query_row("SELECT COUNT(*) FROM pdf_files", [], |row| row.get(0))
+        .unwrap_or(0);
+    let ocr_pending: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pdf_files WHERE needs_ocr = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    PdfIndexStats {
+        ok: true,
+        total: total.max(0) as usize,
+        ocr_pending: ocr_pending.max(0) as usize,
+        error: None,
+    }
+}
+
 /// Returns up to `limit` paths currently flagged with `needs_ocr = 1`.
 pub fn list_pdfs_needing_ocr(db_path: &str, limit: usize) -> Vec<String> {
     let Ok(conn) = open_db(db_path) else {
@@ -785,27 +837,28 @@ pub fn open_pdf(db_path: &str, query: &str) -> PdfOpenReport {
 }
 
 fn search_terms(query: &str) -> Vec<String> {
-    let mut terms: Vec<String> = query
+    let raw_terms: Vec<String> = query
         .split(|c: char| !c.is_alphanumeric())
         .filter(|token| !token.is_empty())
-        .map(str::to_string)
+        .map(|token| token.to_lowercase())
         .collect();
-    if terms.len() > 1 {
-        let without_extension: Vec<String> = terms
-            .iter()
-            .filter(|token| !token.eq_ignore_ascii_case("pdf"))
-            .cloned()
-            .collect();
-        if !without_extension.is_empty() {
-            terms = without_extension;
-        }
-    }
+
+    let filtered: Vec<String> = raw_terms
+        .iter()
+        .filter(|token| !QUERY_STOP_WORDS.contains(&token.as_str()))
+        .cloned()
+        .collect();
+
+    let terms = if filtered.is_empty() {
+        raw_terms
+    } else {
+        filtered
+    };
 
     let mut seen = Vec::new();
     for term in terms {
-        let key = term.to_lowercase();
-        if !seen.iter().any(|existing: &String| existing == &key) {
-            seen.push(key);
+        if !seen.iter().any(|existing: &String| existing == &term) {
+            seen.push(term);
         }
     }
     seen
@@ -820,8 +873,7 @@ fn fts_match_expression(terms: &[String], operator: &str) -> String {
 }
 
 fn run_search(conn: &Connection, match_expression: &str) -> Result<Vec<SearchRow>, String> {
-    // BM25 weights: filename (4.0) slightly higher than content_text (2.5),
-    // while strong multi-term matches inside content_text still rank #1.
+    // BM25 weights: filename (3.0) over content_text (1.0); unindexed columns are 0.0.
     let mut statement = conn
         .prepare(
             "SELECT
@@ -832,7 +884,7 @@ fn run_search(conn: &Connection, match_expression: &str) -> Result<Vec<SearchRow
                  p.blake3_hash,
                  snippet(pdf_fts, 1, '', '', '…', 14),
                  snippet(pdf_fts, 0, '', '', '…', 10),
-                 bm25(pdf_fts, 4.0, 2.5, 0.0, 0.0) AS rank
+                 bm25(pdf_fts, 3.0, 1.0, 0.0, 0.0) AS rank
              FROM pdf_fts AS f
              INNER JOIN pdf_files AS p ON p.path = f.path
              WHERE pdf_fts MATCH ?1
@@ -994,6 +1046,37 @@ mod tests {
         assert_eq!(ocr_hit.matches.len(), 1);
         assert_eq!(ocr_hit.matches[0].filename, "scanned.pdf");
         assert!(ocr_hit.matches[0].snippet.contains("Cloud Practitioner"));
+    }
+
+    #[test]
+    fn or_fallback_handles_voice_typos_and_stats_counts_ocr() {
+        let temp = TempDir::new("typo");
+        let root = temp.path().join("storage");
+        let db_path = temp.path().join("files/pdf_index.db");
+        let db = db_path.to_str().unwrap();
+
+        let java_cert = build_pdf(
+            "BT /F1 12 Tf 72 720 Td (Java Completion Certificate Honors) Tj ET",
+        );
+        let bill = build_pdf("BT /F1 12 Tf 72 720 Td (Monthly Water Utility Bill Receipt) Tj ET");
+        let scanned = build_pdf("");
+
+        write_bytes(&root.join("Documents/java_cert.pdf"), &java_cert);
+        write_bytes(&root.join("Download/water_bill.pdf"), &bill);
+        write_bytes(&root.join("Download/scan_id.pdf"), &scanned);
+
+        assert!(index_pdfs(&root, db).ok);
+
+        // Voice typo: "compilation" instead of "completion" still surfaces Java cert #1 via OR fallback.
+        let hit = search_pdfs(db, "give me Java compilation certificate", 5);
+        assert!(hit.ok, "error: {:?}", hit.error);
+        assert!(!hit.matches.is_empty(), "expected OR fallback hit");
+        assert_eq!(hit.matches[0].filename, "java_cert.pdf");
+
+        let stats = pdf_index_stats(db);
+        assert!(stats.ok);
+        assert_eq!(stats.total, 3);
+        assert_eq!(stats.ocr_pending, 1);
     }
 
     #[test]
