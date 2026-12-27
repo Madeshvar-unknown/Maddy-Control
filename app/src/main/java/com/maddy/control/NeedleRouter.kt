@@ -71,6 +71,7 @@ object NeedleRouter {
         val size: Long,
         val hash: String,
         val paths: List<String>,
+        val relativePaths: List<String> = emptyList(),
     )
 
     data class DuplicateScan(
@@ -537,12 +538,20 @@ object NeedleRouter {
                         if (path.isNotBlank()) add(path)
                     }
                 }
+                val relativePaths = buildList {
+                    val relArray = group.optJSONArray("relative_paths") ?: return@buildList
+                    for (relIndex in 0 until relArray.length()) {
+                        val rel = relArray.optString(relIndex)
+                        if (rel.isNotBlank()) add(rel)
+                    }
+                }
                 if (paths.size >= 2) {
                     add(
                         DuplicateGroup(
                             size = group.optLong("size", 0L),
                             hash = group.optString("hash"),
                             paths = paths,
+                            relativePaths = relativePaths,
                         ),
                     )
                 }

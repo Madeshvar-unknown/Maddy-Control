@@ -921,21 +921,54 @@ class MainActivity : Activity() {
             })
 
             for ((copyIndex, path) in group.paths.withIndex()) {
-                val displayPath = path.removePrefix(STORAGE_ROOT_PREFIX)
-                val suffix = if (copyIndex == 0) " (original — keep)" else ""
+                val relPath = group.relativePaths.getOrNull(copyIndex)
+                    ?.takeIf { it.isNotBlank() }
+                    ?: path.removePrefix(STORAGE_ROOT_PREFIX)
+                val fileName = File(relPath).name.ifBlank { File(path).name }
+                val relFolder = File(relPath).parent?.replace('\\', '/') ?: ""
+
+                val itemRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(2), 0, dp(2))
+                }
                 val box = CheckBox(this).apply {
-                    text = "$displayPath$suffix"
-                    textSize = 12f
-                    setTextColor(
-                        getColor(if (copyIndex == 0) R.color.text_secondary else R.color.text_primary),
-                    )
-                    // Keep the first copy unchecked as the original; extras are pre-selected
-                    // for review only (never auto-deleted without confirmation).
+                    // Keep index 0 (the smart-sorted original) unchecked and labeled clearly.
                     isChecked = copyIndex > 0
                     setOnCheckedChangeListener { _, _ -> refreshDeleteButton() }
                 }
+                val labelColumn = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(2), 0, 0, 0)
+                }
+                val titleText = if (copyIndex == 0) {
+                    "$fileName  ·  Keep (Original)"
+                } else {
+                    fileName
+                }
+                labelColumn.addView(TextView(this).apply {
+                    text = titleText
+                    textSize = 12.5f
+                    setTypeface(typeface, if (copyIndex == 0) Typeface.BOLD else Typeface.NORMAL)
+                    setTextColor(
+                        getColor(if (copyIndex == 0) R.color.accent else R.color.text_primary),
+                    )
+                })
+                labelColumn.addView(TextView(this).apply {
+                    text = if (relFolder.isNotEmpty()) relFolder else relPath
+                    textSize = 11f
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(getColor(R.color.text_secondary))
+                })
+
+                itemRow.addView(box)
+                itemRow.addView(
+                    labelColumn,
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                )
+                labelColumn.setOnClickListener { box.isChecked = !box.isChecked }
                 checkboxes += box to path
-                card.addView(box)
+                card.addView(itemRow)
             }
         }
 
@@ -1809,19 +1842,24 @@ class MainActivity : Activity() {
             return
         }
         val entries = mutableListOf<Pair<String, String>>()
+        val initialChecked = mutableListOf<Boolean>()
         for ((groupIndex, group) in scan.groups.withIndex()) {
             val sizeLabel = formatBytes(group.size)
-            for (path in group.paths) {
-                val displayPath = path.removePrefix(STORAGE_ROOT_PREFIX)
-                val label = "Group ${groupIndex + 1} · $sizeLabel · $displayPath"
+            for ((copyIndex, path) in group.paths.withIndex()) {
+                val displayPath = group.relativePaths.getOrNull(copyIndex)
+                    ?.takeIf { it.isNotBlank() }
+                    ?: path.removePrefix(STORAGE_ROOT_PREFIX)
+                val tag = if (copyIndex == 0) " · Keep (Original)" else ""
+                val label = "Group ${groupIndex + 1} · $sizeLabel · $displayPath$tag"
                 entries += label to path
+                initialChecked += copyIndex > 0
             }
         }
         if (entries.isEmpty()) return
 
         val labels = entries.map { it.first }.toTypedArray()
         val paths = entries.map { it.second }
-        val checked = BooleanArray(paths.size)
+        val checked = initialChecked.toBooleanArray()
         duplicateDialog?.dismiss()
         var handled = false
         var dialogRef: AlertDialog? = null
@@ -1870,7 +1908,7 @@ class MainActivity : Activity() {
         dialogRef = alert
         duplicateDialog = alert
         alert.setOnShowListener {
-            alert.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = false
+            alert.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled = checked.any { it }
         }
         alert.show()
     }
