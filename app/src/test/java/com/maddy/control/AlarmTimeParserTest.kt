@@ -53,6 +53,98 @@ class AlarmTimeParserTest {
     }
 
     @Test
+    fun parsesHourOnlyAndSpacedDottedAmPmFormats() {
+        val cases = listOf(
+            "set alarm at 8 a.m. tomorrow" to (8 to 0),
+            "8 a.m." to (8 to 0),
+            "8 p.m." to (20 to 0),
+            "10 a.m." to (10 to 0),
+            "7.30 a.m." to (7 to 30),
+            "8 a. m." to (8 to 0),
+            "8 p. m." to (20 to 0),
+            "8 a m" to (8 to 0),
+            "8 p m" to (20 to 0),
+            "7.30 a. m." to (7 to 30),
+            "12 a.m." to (0 to 0),
+            "12 p.m." to (12 to 0),
+        )
+        for ((input, expected) in cases) {
+            val parsed = NeedleRouter.parseClockTime(input)
+            assertNotNull("Expected time for \"$input\"", parsed)
+            assertEquals("Hour mismatch for \"$input\"", expected.first, parsed!!.hour)
+            assertEquals("Minute mismatch for \"$input\"", expected.second, parsed.minute)
+            assertTrue("Expected hasTimeExpression for \"$input\"", NeedleRouter.hasTimeExpression(input))
+        }
+
+        val routed = NeedleRouter.matchFastPreRoute("set alarm at 8 a.m. tomorrow")
+        assertNotNull(routed)
+        assertEquals("set_alarm", routed!!.toolCalls.first().name)
+        assertEquals(8, routed.toolCalls.first().arguments.getInt("hour"))
+        assertEquals(0, routed.toolCalls.first().arguments.getInt("minute"))
+    }
+
+    @Test
+    fun separatesCasualChatFromToolPromptsAndSanitizesMalformedToolCalls() {
+        val casualInputs = listOf(
+            "hi maddy what you are doing",
+            "what's your specialisation",
+            "I'm exhausted",
+        )
+        for (input in casualInputs) {
+            assertTrue(
+                "Casual input should not inject tools: \"$input\"",
+                MaddyAgentManager.selectToolsForPrompt(input).isEmpty(),
+            )
+            assertEquals(
+                MaddyAgentManager.CASUAL_SYSTEM_PROMPT,
+                MaddyAgentManager.buildSystemPromptForPrompt(input),
+            )
+        }
+
+        val alarmTools = MaddyAgentManager.selectToolsForPrompt("set alarm at 8 a.m. tomorrow")
+        assertEquals(listOf("set_alarm"), alarmTools.map { it.name })
+        val alarmPrompt = MaddyAgentManager.buildSystemPromptForPrompt("set alarm at 8 a.m. tomorrow")
+        assertTrue(alarmPrompt.contains("<|tool_list_start|>["))
+        assertTrue(alarmPrompt.contains("]<|tool_list_end|>"))
+        assertFalse(alarmPrompt.contains("<tool_call>"))
+        assertFalse(alarmPrompt.contains("Downloads"))
+
+        val dupeTools = MaddyAgentManager.selectToolsForPrompt("find duplicate files in my photos")
+        assertTrue(dupeTools.any { it.name == "find_duplicates" })
+        val dupePrompt = MaddyAgentManager.buildSystemPromptForPrompt("find duplicate files in my photos")
+        assertFalse(dupePrompt.contains("Downloads"))
+
+        // Malformed <tool_call fragment must never leak to chat or TTS.
+        val malformed = "<tool_call{\"name\":\"find_duplicates\",\"args\":{\"folder\":\"Downloads\"}}]"
+        assertTrue(MaddyAgentManager.containsToolCallMarker(malformed))
+        assertEquals("", MaddyAgentManager.sanitizeOutput(malformed))
+        assertEquals("Sure!", MaddyAgentManager.sanitizeOutput("Sure! <tool_call{\"name\":\"x\"}}]"))
+
+        // Valid LFM2.5 tool call with parentheses inside quoted string.
+        val validPythonic =
+            "<|tool_call_start|>[set_alarm(hour=8, minute=0, label=\"Wake up (early)\")]<|tool_call_end|>"
+        assertTrue(MaddyAgentManager.containsToolCallMarker(validPythonic))
+        assertEquals("", MaddyAgentManager.sanitizeOutput(validPythonic))
+        val parsed = MaddyAgentManager.parseToolCallJson(validPythonic, setOf("set_alarm"))
+        assertNotNull(parsed)
+        assertEquals("set_alarm", parsed!!.first)
+        assertEquals(8, parsed.second.getInt("hour"))
+        assertEquals(0, parsed.second.getInt("minute"))
+        assertEquals("Wake up (early)", parsed.second.getString("label"))
+
+        // Truncated Pythonic tool call must be rejected.
+        val truncated = "<|tool_call_start|>[set_alarm(hour="
+        assertTrue(MaddyAgentManager.containsToolCallMarker(truncated))
+        assertNull(MaddyAgentManager.parseToolCallJson(truncated, setOf("set_alarm")))
+        assertEquals("", MaddyAgentManager.sanitizeOutput(truncated))
+
+        // Streaming partial prefix guard prevents flashing <tool_call or <|tool_call_start|>.
+        assertTrue(MaddyAgentManager.hasPendingControlPrefix("<tool"))
+        assertTrue(MaddyAgentManager.hasPendingControlPrefix("<|tool_call_st"))
+        assertFalse(MaddyAgentManager.hasPendingControlPrefix("I am doing great!"))
+    }
+
+    @Test
     fun detectsMissingTimeAndBlocksHallucinatedLabels() {
         assertNull(NeedleRouter.parseClockTime("set an alarm for tomorrow"))
         assertFalse(NeedleRouter.hasTimeExpression("set an alarm for tomorrow"))

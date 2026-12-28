@@ -57,16 +57,18 @@ object NeedleRouter {
         "\\bremind(?:\\s+me)?\\b|\\bset\\s+(?:a\\s+)?reminder\\b|\\badd\\s+(?:a\\s+)?reminder\\b",
         RegexOption.IGNORE_CASE,
     )
+    private const val MERIDIEM_PATTERN = "(?:a\\.?\\s*m\\.?|p\\.?\\s*m\\.?)"
+    private val MERIDIEM_CLEAN_REGEX = Regex("[.\\s]+")
     private val TIME_TOKEN_REGEX = Regex(
-        "(?<![\\d:.])(\\d{1,2})(?:[:.](\\d{2}))?\\s*(a\\.m\\.?|p\\.m\\.?|am|pm)?(?![A-Za-z])",
+        "(?<![\\d:.])(\\d{1,2})(?:[:.](\\d{2}))?\\s*($MERIDIEM_PATTERN)?(?![A-Za-z])",
         RegexOption.IGNORE_CASE,
     )
     private val HALF_PAST_REGEX = Regex(
-        "\\bhalf\\s+past\\s+(\\d{1,2})(?:\\s*(a\\.m\\.?|p\\.m\\.?|am|pm))?(?![A-Za-z])",
+        "\\bhalf\\s+past\\s+(\\d{1,2})(?:\\s*($MERIDIEM_PATTERN))?(?![A-Za-z])",
         RegexOption.IGNORE_CASE,
     )
     private val TIME_HINT_REGEX = Regex(
-        "\\b(?:a\\.m\\.?|p\\.m\\.?|am|pm|morning|evening|afternoon|noon|midnight|tonight|half\\s+past)\\b|\\bin\\s+\\d+\\s*(?:minutes?|mins?|min|hours?|hrs?|hr)\\b|\\d{1,2}[:.]\\d{2}",
+        "\\b$MERIDIEM_PATTERN(?![A-Za-z])|\\b(?:morning|evening|afternoon|noon|midnight|tonight|half\\s+past)\\b|\\bin\\s+\\d+\\s*(?:minutes?|mins?|min|hours?|hrs?|hr)\\b|\\d{1,2}[:.]\\d{2}",
         RegexOption.IGNORE_CASE,
     )
     private val LABEL_STOP_WORDS = setOf(
@@ -781,7 +783,7 @@ object NeedleRouter {
         val halfPast = HALF_PAST_REGEX.find(text)
         if (halfPast != null) {
             val rawHour = halfPast.groupValues[1].toIntOrNull()
-            val meridiem = halfPast.groupValues[2].lowercase().replace(".", "")
+            val meridiem = halfPast.groupValues[2].lowercase().replace(MERIDIEM_CLEAN_REGEX, "")
             if (rawHour != null) {
                 val hour = when {
                     meridiem == "am" && rawHour in 1..12 -> if (rawHour == 12) 0 else rawHour
@@ -802,7 +804,7 @@ object NeedleRouter {
             val rawHour = match.groupValues[1].toIntOrNull() ?: continue
             val hasMinute = match.groupValues[2].isNotEmpty()
             val minute = match.groupValues[2].toIntOrNull() ?: 0
-            val meridiem = match.groupValues[3].lowercase().replace(".", "")
+            val meridiem = match.groupValues[3].lowercase().replace(MERIDIEM_CLEAN_REGEX, "")
 
             // Skip bare numbers without separator or am/pm unless preceded by at/for or alone.
             if (!hasMinute && meridiem.isEmpty()) {

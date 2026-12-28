@@ -30,6 +30,8 @@ object MaddyLlmEngine {
         val threads: Int = DEFAULT_THREADS,
         val cancelled: Boolean = false,
         val error: String? = null,
+        val rawPromptTokens: Int = 0,
+        val stopReason: String? = null,
     )
 
     /** Invoked from native C++ code for each complete UTF-8/UTF-16 token piece. */
@@ -182,6 +184,7 @@ object MaddyLlmEngine {
         val raw = runCatching { nativeGetLastMetrics() }.getOrNull() ?: return null
         val json = runCatching { org.json.JSONObject(raw) }.getOrNull() ?: return null
         val err = json.optString("error").takeIf { it.isNotBlank() && it != "null" }
+        val stopReason = json.optString("stop_reason").takeIf { it.isNotBlank() && it != "null" }
         return Metrics(
             ttftMs = json.optDouble("ttft_ms", 0.0),
             tokPerSec = json.optDouble("tok_per_s", 0.0),
@@ -192,6 +195,8 @@ object MaddyLlmEngine {
             threads = json.optInt("threads", DEFAULT_THREADS),
             cancelled = json.optBoolean("cancelled", false),
             error = err,
+            rawPromptTokens = json.optInt("raw_prompt_tokens", 0),
+            stopReason = stopReason,
         )
     }
 

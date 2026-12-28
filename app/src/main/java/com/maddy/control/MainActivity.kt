@@ -75,6 +75,7 @@ class MainActivity : Activity() {
     private lateinit var logView: TextView
     private lateinit var modelFileText: TextView
     private lateinit var speedTelemetryText: TextView
+    private lateinit var lastPromptDebugText: TextView
     private lateinit var thread3Button: TextView
     private lateinit var thread4Button: TextView
     private lateinit var pdfStatsText: TextView
@@ -625,6 +626,16 @@ class MainActivity : Activity() {
         }
         content.addView(speedTelemetryText)
 
+        lastPromptDebugText = TextView(this).apply {
+            text = "Last LLM prompt: —"
+            setTextColor(getColor(R.color.text_secondary))
+            typeface = Typeface.MONOSPACE
+            textSize = 10f
+            setTextIsSelectable(true)
+            setPadding(dp(4), dp(2), dp(4), dp(6))
+        }
+        content.addView(lastPromptDebugText)
+
         content.addView(TextView(this).apply {
             text = "Search Provider & API Key (Optional)"
             setTextColor(getColor(R.color.text_primary))
@@ -1056,6 +1067,18 @@ class MainActivity : Activity() {
                     }
                     refreshActiveModelInfo()
                     Log.d(TAG, line)
+                }
+
+                override fun onPromptDebug(
+                    prompt: String,
+                    rawPromptTokens: Int,
+                    generatedTokens: Int,
+                    stopReason: String?,
+                ) {
+                    if (!::lastPromptDebugText.isInitialized) return
+                    val stop = stopReason?.takeIf { it.isNotBlank() } ?: "-"
+                    lastPromptDebugText.text =
+                        "Last LLM prompt ($rawPromptTokens raw tok · $generatedTokens gen · stop=$stop):\n$prompt"
                 }
             },
         )
