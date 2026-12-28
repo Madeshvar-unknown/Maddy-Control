@@ -70,6 +70,7 @@ int32_t g_active_threads = kDefaultThreads;
 bool g_last_cancelled = false;
 std::string g_last_error;
 std::string g_last_stop_reason;
+std::string g_last_prompt_token_debug;
 
 void set_last_error(const std::string& error, bool cancelled = false, const std::string& stop_reason = "") {
     std::lock_guard<std::mutex> lock(g_metrics_mutex);
@@ -322,7 +323,8 @@ void store_metrics(
     int32_t threads,
     bool cancelled,
     const std::string& error,
-    const std::string& stop_reason
+    const std::string& stop_reason,
+    const std::string& prompt_token_debug
 ) {
     std::lock_guard<std::mutex> lock(g_metrics_mutex);
     g_last_ttft_ms = ttft_ms;
@@ -336,6 +338,63 @@ void store_metrics(
     g_last_cancelled = cancelled;
     g_last_error = error;
     g_last_stop_reason = stop_reason;
+    g_last_prompt_token_debug = prompt_token_debug;
+}
+
+// Renders the head (and tail, if truncated) of the tokenized prompt so the
+// Debug drawer can verify BOS handling and special-token splits on device.
+std::string build_prompt_token_preview(
+    const llama_vocab* vocab,
+    const std::vector<llama_token>& tokens
+) {
+    constexpr size_t kMaxTokens = 96;
+    constexpr size_t kMaxPieceChars = 80;
+    std::string out;
+    out.reserve(2048);
+    auto append_token = [&](size_t index) {
+        const llama_token token = tokens[index];
+        std::string piece = token_to_piece_str(vocab, token, true);
+        std::string visible;
+        visible.reserve(piece.size());
+        for (unsigned char c : piece) {
+            switch (c) {
+                case '\n': visible += "\\n"; break;
+                case '\r': visible += "\\r"; break;
+                case '\t': visible += "\\t"; break;
+                case '\\': visible += "\\\\"; break;
+                default:
+                    if (c < 0x20 || c == 0x7f) {
+                        char buf[8];
+                        std::snprintf(buf, sizeof(buf), "\\x%02x", c);
+                        visible += buf;
+                    } else {
+                        visible += static_cast<char>(c);
+                    }
+                    break;
+            }
+        }
+        if (visible.size() > kMaxPieceChars) {
+            visible.resize(kMaxPieceChars);
+            visible += "...";
+        }
+        out += "[";
+        out += std::to_string(index);
+        out += "] id=";
+        out += std::to_string(static_cast<int32_t>(token));
+        out += " '";
+        out += visible;
+        out += "'\n";
+    };
+
+    if (tokens.size() <= kMaxTokens) {
+        for (size_t i = 0; i < tokens.size(); ++i) append_token(i);
+    } else {
+        const size_t head = kMaxTokens / 2;
+        for (size_t i = 0; i < head; ++i) append_token(i);
+        out += "... " + std::to_string(tokens.size() - kMaxTokens) + " tokens omitted ...\n";
+        for (size_t i = tokens.size() - (kMaxTokens - head); i < tokens.size(); ++i) append_token(i);
+    }
+    return out;
 }
 
 std::string jstring_to_std(JNIEnv* env, jstring value) {
@@ -499,6 +558,8 @@ Java_com_maddy_control_MaddyLlmEngine_nativeGenerateStream(
          static_cast<int32_t>(llama_vocab_bos(vocab)),
          tokens.empty() ? -1 : static_cast<int32_t>(tokens[0]));
     LOGI("Formatted prompt:\n%s", prompt.c_str());
+    const std::string prompt_token_debug = build_prompt_token_preview(vocab, tokens);
+    LOGI("Prompt token preview:\n%s", prompt_token_debug.c_str());
 
     const int32_t n_ctx = static_cast<int32_t>(llama_n_ctx(g_ctx));
     const int32_t max_prompt = std::max(64, n_ctx - 128);
@@ -735,7 +796,8 @@ Java_com_maddy_control_MaddyLlmEngine_nativeGenerateStream(
         g_active_threads,
         cancelled,
         run_error,
-        stop_reason
+        stop_reason,
+        prompt_token_debug
     );
     LOGI("Metrics: TTFT=%.1f ms (pp=%.2f tok/s), decode=%.2f tok/s (%d tok in %.1f ms, raw_prompt_tok=%d, threads=%d, kv_reused=%zu, prompt_eval=%d, cancelled=%d, stop=%s, err=%s)",
          ttft_ms, pp_tok_per_s, tok_per_s, gen_tokens, decode_ms, raw_prompt_tokens, g_active_threads, common_prefix, prompt_eval_count, cancelled, stop_reason.c_str(), run_error.c_str());
@@ -771,6 +833,7 @@ Java_com_maddy_control_MaddyLlmEngine_nativeGetLastMetrics(JNIEnv* env, jobject 
     bool cancelled;
     std::string error;
     std::string stop_reason;
+    std::string prompt_token_debug;
     {
         std::lock_guard<std::mutex> lock(g_metrics_mutex);
         ttft_ms = g_last_ttft_ms;
@@ -784,9 +847,11 @@ Java_com_maddy_control_MaddyLlmEngine_nativeGetLastMetrics(JNIEnv* env, jobject 
         cancelled = g_last_cancelled;
         error = g_last_error;
         stop_reason = g_last_stop_reason;
+        prompt_token_debug = g_last_prompt_token_debug;
     }
     const std::string escaped_error = json_escape(error);
     const std::string escaped_stop = json_escape(stop_reason);
+    const std::string escaped_token_debug = json_escape(prompt_token_debug);
     char header[256];
     std::snprintf(
         header,
@@ -803,7 +868,8 @@ Java_com_maddy_control_MaddyLlmEngine_nativeGetLastMetrics(JNIEnv* env, jobject 
         cancelled ? "true" : "false"
     );
     std::string json(header);
-    json += "\"error\":\"" + escaped_error + "\",\"stop_reason\":\"" + escaped_stop + "\"}";
+    json += "\"error\":\"" + escaped_error + "\",\"stop_reason\":\"" + escaped_stop +
+        "\",\"prompt_token_debug\":\"" + escaped_token_debug + "\"}";
     return env->NewStringUTF(json.c_str());
 }
 

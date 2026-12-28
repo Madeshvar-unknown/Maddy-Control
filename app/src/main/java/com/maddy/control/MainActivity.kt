@@ -1074,11 +1074,15 @@ class MainActivity : Activity() {
                     rawPromptTokens: Int,
                     generatedTokens: Int,
                     stopReason: String?,
+                    promptTokenDebug: String,
                 ) {
                     if (!::lastPromptDebugText.isInitialized) return
                     val stop = stopReason?.takeIf { it.isNotBlank() } ?: "-"
+                    val preview = promptTokenDebug.takeIf { it.isNotBlank() }?.let {
+                        "\n\nTokenized preview:\n$it"
+                    }.orEmpty()
                     lastPromptDebugText.text =
-                        "Last LLM prompt ($rawPromptTokens raw tok · $generatedTokens gen · stop=$stop):\n$prompt"
+                        "Last LLM prompt ($rawPromptTokens raw tok · $generatedTokens gen · stop=$stop):\n$prompt$preview"
                 }
             },
         )

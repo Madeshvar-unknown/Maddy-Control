@@ -32,6 +32,7 @@ object MaddyLlmEngine {
         val error: String? = null,
         val rawPromptTokens: Int = 0,
         val stopReason: String? = null,
+        val promptTokenDebug: String = "",
     )
 
     /** Invoked from native C++ code for each complete UTF-8/UTF-16 token piece. */
@@ -197,6 +198,7 @@ object MaddyLlmEngine {
             error = err,
             rawPromptTokens = json.optInt("raw_prompt_tokens", 0),
             stopReason = stopReason,
+            promptTokenDebug = json.optString("prompt_token_debug"),
         )
     }
 

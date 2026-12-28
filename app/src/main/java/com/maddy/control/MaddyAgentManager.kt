@@ -52,6 +52,7 @@ class MaddyAgentManager(
             rawPromptTokens: Int,
             generatedTokens: Int,
             stopReason: String?,
+            promptTokenDebug: String = "",
         ) {}
         fun onShoppingResults(result: ShoppingSearchEngine.ShoppingResult)
         fun onWebResults(response: WebSearchClient.SearchResponse)
@@ -470,6 +471,9 @@ class MaddyAgentManager(
             ),
         )
         Log.i(TAG, "Formatted prompt (${metrics.rawPromptTokens} raw tokens):\n$formattedPrompt")
+        if (metrics.promptTokenDebug.isNotBlank()) {
+            Log.i(TAG, "Prompt token preview:\n${metrics.promptTokenDebug}")
+        }
         main.post {
             listener.onMetricsUpdated(metrics)
             listener.onPromptDebug(
@@ -477,6 +481,7 @@ class MaddyAgentManager(
                 rawPromptTokens = metrics.rawPromptTokens,
                 generatedTokens = metrics.tokens,
                 stopReason = metrics.stopReason,
+                promptTokenDebug = metrics.promptTokenDebug,
             )
         }
     }
@@ -879,6 +884,9 @@ class MaddyAgentManager(
     ): String {
         val thinkingModel = isThinkingModel(activeModelName)
         return buildString {
+            // LFM2.5's official template starts with <|startoftext|>. Emit it explicitly so
+            // the native tokenizer runs with add_special=false (never missing or doubled BOS).
+            if (isLfmModel(activeModelName)) append("<|startoftext|>")
             append("<|im_start|>system\n")
             append(systemPrompt)
             append("<|im_end|>\n")
@@ -970,7 +978,7 @@ class MaddyAgentManager(
             val requiredJson: String = "[]",
         ) {
             fun toSchemaJson(): String =
-                "{\"name\":\"$name\",\"description\":\"$description\"," +
+                "{\"name\":${JSONObject.quote(name)},\"description\":${JSONObject.quote(description)}," +
                     "\"parameters\":{\"type\":\"object\",\"properties\":{$propertiesJson}," +
                     "\"required\":$requiredJson}}"
         }
@@ -1407,7 +1415,13 @@ class MaddyAgentManager(
             return args
         }
 
-        /** Only known reasoning/thinking checkpoints get the empty `<think>` prefill. */
+        /** LFM2/LFM2.5 chat template uses an explicit `<|startoftext|>` BOS token. */
+        fun isLfmModel(modelFileName: String?): Boolean {
+            val lower = modelFileName?.lowercase(Locale.US) ?: return false
+            return lower.contains("lfm")
+        }
+
+        /** Only known reasoning/thinking checkpoints get the empty ` thinking` prefill. */
         fun isThinkingModel(modelFileName: String?): Boolean {
             val lower = modelFileName?.lowercase(Locale.US) ?: return false
             return lower.contains("qwen3") ||
