@@ -16,6 +16,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
+import android.text.InputType
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -33,6 +34,7 @@ import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -76,6 +78,9 @@ class MainActivity : Activity() {
     private lateinit var thread3Button: TextView
     private lateinit var thread4Button: TextView
     private lateinit var pdfStatsText: TextView
+    private lateinit var searchProviderSelector: TextView
+    private lateinit var searchApiKeyInput: EditText
+    private lateinit var searchTestText: TextView
     private lateinit var debugPanel: LinearLayout
     private lateinit var debugHeader: TextView
     private lateinit var voiceChip: TextView
@@ -86,6 +91,8 @@ class MainActivity : Activity() {
     private var streamingBubbleText: TextView? = null
     private var toolBadgeRow: LinearLayout? = null
     private var lastUserBubbleText: String? = null
+    private var pendingShoppingVerdictUi: ((String) -> Unit)? = null
+    private var pendingWebAnswerUi: ((String) -> Unit)? = null
 
     private lateinit var prefs: SharedPreferences
     private var voiceReplyOn = true
@@ -156,6 +163,8 @@ class MainActivity : Activity() {
         val pdfMatches: List<NeedleRouter.PdfMatch> = emptyList(),
         val healthReport: DeviceHealthScanner.HealthReport? = null,
         val explainHealth: Boolean = false,
+        val shoppingResult: ShoppingSearchEngine.ShoppingResult? = null,
+        val webResult: WebSearchClient.SearchResponse? = null,
         val deferWakeFinish: Boolean = false,
     )
 
@@ -609,6 +618,59 @@ class MainActivity : Activity() {
         }
         content.addView(speedTelemetryText)
 
+        content.addView(TextView(this).apply {
+            text = "Search Provider & API Key (Optional)"
+            setTextColor(getColor(R.color.text_primary))
+            textSize = 12f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dp(4), dp(10), dp(4), dp(4))
+        })
+        searchProviderSelector = pillButton(WebSearchClient.getProvider(this).label, getColor(R.color.accent)).apply {
+            gravity = Gravity.CENTER
+            textSize = 12f
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(5) }
+            setOnClickListener { showSearchProviderPicker() }
+        }
+        content.addView(searchProviderSelector)
+
+        searchApiKeyInput = EditText(this).apply {
+            hint = "Optional API key (Serper or Tavily)"
+            setTextColor(getColor(R.color.text_primary))
+            setHintTextColor(getColor(R.color.text_secondary))
+            textSize = 12f
+            setSingleLine()
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            setPadding(dp(9), dp(8), dp(9), dp(8))
+            background = glassBackground(
+                12,
+                getColor(R.color.glass_card_bright),
+                getColor(R.color.glass_card),
+                getColor(R.color.glass_border),
+            )
+            setText(WebSearchClient.getKeyForEditing(this@MainActivity, WebSearchClient.getProvider(this@MainActivity)))
+        }
+        content.addView(
+            searchApiKeyInput,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(4) },
+        )
+
+        searchTestText = TextView(this).apply {
+            setTextColor(getColor(R.color.text_secondary))
+            typeface = Typeface.MONOSPACE
+            textSize = 11f
+            setPadding(dp(4), dp(2), dp(4), dp(4))
+        }
+        content.addView(searchTestText)
+        refreshSearchProviderStatus()
+        content.addView(actionButton("Test Search") { runSearchProviderTest() })
+
         debugPanel.addView(
             ScrollView(this).apply { addView(content) },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
@@ -681,6 +743,57 @@ class MainActivity : Activity() {
             main.post {
                 log("PDF index ready ($indexed updated, $ocr OCR)")
                 refreshPdfStats()
+            }
+        }
+    }
+
+    private fun showSearchProviderPicker() {
+        if (isFinishing || isDestroyed) return
+        val oldProvider = WebSearchClient.getProvider(this)
+        WebSearchClient.setKeyForEditing(this, oldProvider, searchApiKeyInput.text.toString())
+        val providers = WebSearchClient.Provider.entries
+        val labels = providers.map { it.label }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Search Provider")
+            .setSingleChoiceItems(labels, oldProvider.ordinal) { dialog, which ->
+                val chosen = providers.getOrNull(which) ?: WebSearchClient.Provider.AUTO
+                WebSearchClient.setProvider(this, chosen)
+                searchProviderSelector.text = chosen.label
+                searchApiKeyInput.setText(WebSearchClient.getKeyForEditing(this, chosen))
+                refreshSearchProviderStatus()
+                dialog.dismiss()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun refreshSearchProviderStatus() {
+        if (!::searchTestText.isInitialized) return
+        val provider = WebSearchClient.getProvider(this)
+        val key = WebSearchClient.getKeyForEditing(this, provider)
+        val active = WebSearchClient.activeProviderLabel(this)
+        val keyState = if (key.isBlank()) "not set" else "set"
+        searchTestText.text = "Selected: ${provider.label}\nActive: $active · Key: $keyState"
+    }
+
+    private fun runSearchProviderTest() {
+        val provider = WebSearchClient.getProvider(this)
+        WebSearchClient.setKeyForEditing(this, provider, searchApiKeyInput.text.toString())
+        refreshSearchProviderStatus()
+        searchTestText.text = "Testing ${provider.label}…"
+        worker.execute {
+            val response = WebSearchClient.search(this, "wireless earbuds price India", 5)
+            main.post {
+                val line = if (response.ok) {
+                    val top = response.results.firstOrNull()
+                    val topLabel = top?.let { " · top: ${it.title.take(50)} (${it.domain})" }.orEmpty()
+                    "Test OK · ${response.provider} · ${response.results.size} result(s)$topLabel"
+                } else {
+                    "Test failed · ${response.provider}: ${response.error ?: "unknown error"}"
+                }
+                searchTestText.text = line
+                log(line)
+                addBubble(LABEL_MADDY, line)
             }
         }
     }
@@ -845,11 +958,15 @@ class MainActivity : Activity() {
                         streamingBubbleText = it
                     }
                     target?.text = fullText
+                    pendingShoppingVerdictUi?.invoke(fullText)
+                    pendingWebAnswerUi?.invoke(fullText)
                     scrollChatToBottom()
                 }
 
                 override fun onStreamComplete(finalText: String) {
                     updateGenerating(false)
+                    pendingShoppingVerdictUi = null
+                    pendingWebAnswerUi = null
                     val target = streamingBubbleText
                     if (target != null) {
                         target.text = finalText
@@ -869,6 +986,8 @@ class MainActivity : Activity() {
                 }
 
                 override fun onStatusMessage(message: String) {
+                    pendingShoppingVerdictUi = null
+                    pendingWebAnswerUi = null
                     log(message)
                     addBubble(LABEL_MADDY, message)
                     if (!agentManager.isGenerating() || !MaddyLlmEngine.isLoaded()) {
@@ -887,6 +1006,24 @@ class MainActivity : Activity() {
 
                 override fun onHealthScanReady(report: DeviceHealthScanner.HealthReport) {
                     addPhoneHealthCard(report)
+                }
+
+                override fun onShoppingResults(result: ShoppingSearchEngine.ShoppingResult) {
+                    addShoppingCard(result)
+                }
+
+                override fun onWebResults(response: WebSearchClient.SearchResponse) {
+                    addWebAnswerCard(response)
+                }
+
+                override fun onShoppingVerdict(verdict: String) {
+                    pendingShoppingVerdictUi?.invoke(verdict)
+                    pendingShoppingVerdictUi = null
+                }
+
+                override fun onWebAnswer(answer: String) {
+                    pendingWebAnswerUi?.invoke(answer)
+                    pendingWebAnswerUi = null
                 }
 
                 override fun onToolActivity(label: String?) {
@@ -1567,6 +1704,256 @@ class MainActivity : Activity() {
             buttons.addView(summarizeBtn)
             chip.addView(buttons)
             card.addView(chip)
+        }
+
+        chatContainer.addView(card)
+        scrollChatToBottom()
+    }
+
+    private fun searchResultCard(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(14), dp(12), dp(14), dp(12))
+        background = glassBackground(
+            18,
+            getColor(R.color.glass_card_bright),
+            getColor(R.color.glass_card),
+            getColor(R.color.glass_border),
+        )
+        elevation = dp(2).toFloat()
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply {
+            topMargin = dp(6)
+            bottomMargin = dp(6)
+        }
+    }
+
+    private fun searchResultChip(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(10), dp(8), dp(10), dp(8))
+        background = glassBackground(
+            14,
+            getColor(R.color.surface),
+            getColor(R.color.glass_card),
+            getColor(R.color.glass_border),
+        )
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { bottomMargin = dp(6) }
+    }
+
+    private fun formatInr(value: Int): String = String.format(Locale.US, "%,d", value)
+
+    private fun openUrl(url: String) {
+        if (url.isBlank()) return
+        val opened = runCatching {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        }.isSuccess
+        if (!opened) addBubble(LABEL_MADDY, "Couldn't open that link.")
+    }
+
+    private fun verdictView(label: String): TextView = TextView(this).apply {
+        visibility = View.GONE
+        setTextColor(getColor(R.color.accent))
+        textSize = 12f
+        setTypeface(typeface, Typeface.BOLD)
+        setPadding(0, dp(8), 0, 0)
+        tag = label
+    }
+
+    private fun addShoppingCard(result: ShoppingSearchEngine.ShoppingResult) {
+        if (!::chatContainer.isInitialized) return
+        val card = searchResultCard()
+
+        card.addView(TextView(this).apply {
+            text = if (result.query.isBlank()) "Shopping Compare" else "Shopping Compare · \"${result.query}\""
+            setTextColor(getColor(R.color.text_primary))
+            textSize = 15f
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        val meta = listOfNotNull(
+            result.budgetInr?.let { "Budget under ₹${formatInr(it)}" },
+            result.provider.takeIf { it.isNotBlank() && !result.offline },
+        ).joinToString(" · ")
+        if (meta.isNotEmpty()) {
+            card.addView(TextView(this).apply {
+                text = meta
+                setTextColor(getColor(R.color.text_secondary))
+                textSize = 10.5f
+                setPadding(0, dp(2), 0, dp(8))
+            })
+        }
+
+        when {
+            result.offline -> card.addView(TextView(this).apply {
+                text = "Offline — connect to the internet to compare live prices."
+                setTextColor(getColor(R.color.danger))
+                textSize = 12.5f
+                setPadding(0, dp(4), 0, 0)
+            })
+            !result.ok || result.items.isEmpty() -> card.addView(TextView(this).apply {
+                text = result.error ?: "No matching products found."
+                setTextColor(getColor(R.color.text_secondary))
+                textSize = 12.5f
+                setPadding(0, dp(4), 0, 0)
+            })
+            else -> for (item in result.items) {
+                val chip = searchResultChip()
+                val header = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                header.addView(
+                    TextView(this).apply {
+                        text = "#${item.rank}"
+                        setTextColor(getColor(R.color.accent))
+                        textSize = 13f
+                        setTypeface(typeface, Typeface.BOLD)
+                        setPadding(0, 0, dp(8), 0)
+                    },
+                )
+                header.addView(
+                    TextView(this).apply {
+                        text = item.title
+                        setTextColor(getColor(R.color.text_primary))
+                        textSize = 13f
+                        setTypeface(typeface, Typeface.BOLD)
+                    },
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                )
+                chip.addView(header)
+                val details = buildString {
+                    append(item.store)
+                    item.priceInr?.let { append(" · ₹${formatInr(it)}") } ?: append(" · check store")
+                    item.rating?.let { append(String.format(Locale.US, " · ★%.1f", it)) }
+                }
+                chip.addView(TextView(this).apply {
+                    text = details
+                    setTextColor(getColor(R.color.text_primary))
+                    textSize = 12f
+                    setPadding(0, dp(3), 0, 0)
+                })
+                if (item.snippet.isNotBlank()) {
+                    chip.addView(TextView(this).apply {
+                        text = item.snippet
+                        setTextColor(getColor(R.color.text_secondary))
+                        textSize = 11.5f
+                        setTypeface(typeface, Typeface.ITALIC)
+                        setPadding(0, dp(3), 0, dp(6))
+                    })
+                }
+                val buttonRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.END
+                }
+                buttonRow.addView(pillButton("Open", getColor(R.color.accent)).apply {
+                    setOnClickListener { openUrl(item.url) }
+                })
+                chip.addView(buttonRow)
+                card.addView(chip)
+            }
+        }
+
+        val verdict = verdictView("shopping").apply {
+            text = "Maddy"
+            setTextColor(getColor(R.color.text_primary))
+            textSize = 12.5f
+            setTypeface(typeface, Typeface.NORMAL)
+        }
+        card.addView(verdict)
+        pendingShoppingVerdictUi = { text ->
+            if (text.isNotBlank()) {
+                verdict.visibility = View.VISIBLE
+                verdict.text = "Maddy: $text"
+            }
+        }
+
+        chatContainer.addView(card)
+        scrollChatToBottom()
+    }
+
+    private fun addWebAnswerCard(response: WebSearchClient.SearchResponse) {
+        if (!::chatContainer.isInitialized) return
+        val card = searchResultCard()
+
+        card.addView(TextView(this).apply {
+            text = if (response.query.isBlank()) "Web Search" else "Web Search · \"${response.query}\""
+            setTextColor(getColor(R.color.text_primary))
+            textSize = 15f
+            setTypeface(typeface, Typeface.BOLD)
+        })
+        if (response.provider.isNotBlank() && !response.offline) {
+            card.addView(TextView(this).apply {
+                text = response.provider
+                setTextColor(getColor(R.color.text_secondary))
+                textSize = 10.5f
+                setPadding(0, dp(2), 0, dp(8))
+            })
+        }
+
+        when {
+            response.offline -> card.addView(TextView(this).apply {
+                text = "Offline — connect to the internet to search the web."
+                setTextColor(getColor(R.color.danger))
+                textSize = 12.5f
+                setPadding(0, dp(4), 0, 0)
+            })
+            !response.ok || response.results.isEmpty() -> card.addView(TextView(this).apply {
+                text = response.error ?: "No web results found."
+                setTextColor(getColor(R.color.text_secondary))
+                textSize = 12.5f
+                setPadding(0, dp(4), 0, 0)
+            })
+            else -> for (result in response.results.take(5)) {
+                val chip = searchResultChip()
+                chip.addView(TextView(this).apply {
+                    text = result.title
+                    setTextColor(getColor(R.color.text_primary))
+                    textSize = 13f
+                    setTypeface(typeface, Typeface.BOLD)
+                })
+                if (result.domain.isNotBlank()) {
+                    chip.addView(TextView(this).apply {
+                        text = result.domain
+                        setTextColor(getColor(R.color.text_secondary))
+                        textSize = 10.5f
+                        typeface = Typeface.MONOSPACE
+                        setPadding(0, dp(1), 0, dp(2))
+                    })
+                }
+                if (result.snippet.isNotBlank()) {
+                    chip.addView(TextView(this).apply {
+                        text = result.snippet
+                        setTextColor(getColor(R.color.text_secondary))
+                        textSize = 11.5f
+                        setPadding(0, dp(2), 0, dp(6))
+                    })
+                }
+                val buttonRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.END
+                }
+                buttonRow.addView(pillButton("Open", getColor(R.color.accent)).apply {
+                    setOnClickListener { openUrl(result.url) }
+                })
+                chip.addView(buttonRow)
+                card.addView(chip)
+            }
+        }
+
+        val verdict = verdictView("web").apply {
+            setTextColor(getColor(R.color.text_primary))
+            textSize = 12.5f
+            setTypeface(typeface, Typeface.NORMAL)
+        }
+        card.addView(verdict)
+        pendingWebAnswerUi = { text ->
+            if (text.isNotBlank()) {
+                verdict.visibility = View.VISIBLE
+                verdict.text = "Maddy: $text"
+            }
         }
 
         chatContainer.addView(card)
@@ -2368,6 +2755,50 @@ class MainActivity : Activity() {
                     deferWakeFinish = explain,
                 )
             }
+            "web_search" -> {
+                val query = call.arguments.optString("query").trim()
+                if (WebSearchClient.isOnline(this)) agentManager.preload()
+                val response = WebSearchClient.search(this, query, 6)
+                val okWithResults = response.ok && response.results.isNotEmpty()
+                val logLine = if (okWithResults) {
+                    "web_search($query) [$scoreText] -> ${response.results.size} result(s) via ${response.provider}"
+                } else {
+                    "web_search($query) [$scoreText] -> ${response.error ?: "no results"}"
+                }
+                Outcome(
+                    log = logLine,
+                    message = when {
+                        response.offline -> "You're offline. Connect to the internet to search the web."
+                        !okWithResults -> "Web search failed: ${response.error ?: "no results"}"
+                        else -> null
+                    },
+                    webResult = response,
+                    deferWakeFinish = okWithResults,
+                )
+            }
+            "shop_search" -> {
+                val query = call.arguments.optString("query").trim()
+                val maxPrice = call.arguments.optString("max_price_inr").replace(",", "").trim().toIntOrNull()
+                    ?.takeIf { it > 0 }
+                if (WebSearchClient.isOnline(this)) agentManager.preload()
+                val result = ShoppingSearchEngine.search(this, query, maxPrice)
+                val okWithItems = result.ok && result.items.isNotEmpty()
+                val logLine = if (okWithItems) {
+                    "shop_search($query, budget=${maxPrice ?: "-"}) [$scoreText] -> ${result.items.size} item(s) via ${result.provider}"
+                } else {
+                    "shop_search($query, budget=${maxPrice ?: "-"}) [$scoreText] -> ${result.error ?: "no items"}"
+                }
+                Outcome(
+                    log = logLine,
+                    message = when {
+                        result.offline -> "You're offline. Connect to the internet to compare live prices."
+                        !okWithItems -> "Shopping search failed: ${result.error ?: "no matching products found"}"
+                        else -> null
+                    },
+                    shoppingResult = result,
+                    deferWakeFinish = okWithItems,
+                )
+            }
             "wake_maddy_agent" -> {
                 val prompt = call.arguments.optString("prompt").trim()
                 main.post {
@@ -2410,6 +2841,20 @@ class MainActivity : Activity() {
                 selectTab(chat = true)
                 addBubble(LABEL_YOU, "Explain my phone health")
                 agentManager.explainHealthReport(healthReport.json)
+            }
+        }
+        outcome.webResult?.let { response ->
+            addWebAnswerCard(response)
+            if (response.ok && response.results.isNotEmpty()) {
+                selectTab(chat = true)
+                agentManager.submitWebAnswer(response)
+            }
+        }
+        outcome.shoppingResult?.let { result ->
+            addShoppingCard(result)
+            if (result.ok && result.items.isNotEmpty()) {
+                selectTab(chat = true)
+                agentManager.submitShoppingVerdict(result)
             }
         }
         if (wakeSessionActive && !outcome.deferWakeFinish) {

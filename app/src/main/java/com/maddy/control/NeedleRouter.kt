@@ -86,6 +86,36 @@ object NeedleRouter {
         RegexOption.IGNORE_CASE,
     )
     private val EXPLAIN_REGEX = Regex("\\bexplain\\b", RegexOption.IGNORE_CASE)
+    private val SHOPPING_TRIGGER_REGEX = Regex(
+        "\\b(?:best\\b.*\\b(?:under|below|less\\s+than|within|budget)\\b" +
+            "|price\\s+(?:of|for)\\b" +
+            "|compare\\b.*\\b(?:price|prices|cost|deal|deals)\\b" +
+            "|price\\b.*\\bcompare\\b" +
+            "|amazon(?:\\.in)?\\b" +
+            "|flipkart(?:\\.com)?\\b" +
+            "|buy\\b" +
+            "|cheapest\\b)",
+        RegexOption.IGNORE_CASE,
+    )
+    private val SHOPPING_EXCLUDE_REGEX = Regex(
+        "\\b(?:pdf|pdfs|certificate|certificates|resume|marksheet|invoice|receipt|duplicate|duplicates|organize|organise|reminder|alarm|my\\s+notes?)\\b",
+        RegexOption.IGNORE_CASE,
+    )
+    private val BUDGET_REGEX = Regex(
+        "\\b(?:under|below|less\\s+than|within|max(?:imum)?(?:\\s+budget)?(?:\\s+of)?|budget\\s+(?:of|under|is)?)" +
+            "\\s*(?:₹|rs\\.?|inr)?\\s*([0-9][0-9,]*(?:\\.[0-9]+)?)\\s*(k|thousand)?\\b",
+        RegexOption.IGNORE_CASE,
+    )
+    private val SHOPPING_QUERY_STOP_REGEX = Regex(
+        "\\b(?:best|top|cheapest|cheap|lowest|price\\s+of|price\\s+for|price|prices|compare|comparison" +
+            "|buy|purchase|amazon(?:\\.in)?|flipkart(?:\\.com)?|from|in\\s+india|india|under|below|less\\s+than|within)\\b",
+        RegexOption.IGNORE_CASE,
+    )
+    private val WEB_SEARCH_TRIGGER_REGEX = Regex(
+        "^(?:hey\\s+maddy[,\\s]+|please\\s+)?(?:search\\s+(?:the\\s+)?web\\s+for" +
+            "|search\\s+online\\s+for|google|look\\s+up|latest\\s+news\\s+on|search\\s+for)\\s+(.+)$",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+    )
 
     enum class GateDecision {
         EXECUTE,
@@ -499,11 +529,67 @@ object NeedleRouter {
         if (text.isEmpty()) return null
 
         matchDeviceHealthPreRoute(text)?.let { return it }
+        matchWebSearchPreRoute(text)?.let { return it }
+        matchShoppingPreRoute(text)?.let { return it }
         matchAlarmPreRoute(text)?.let { return it }
         matchReminderPreRoute(text)?.let { return it }
         matchNotePreRoute(text)?.let { return it }
         matchDocumentPreRoute(text)?.let { return it }
         return null
+    }
+
+    /** Deterministic pre-router for live web search / latest news commands. */
+    fun matchWebSearchPreRoute(command: String): RouteResult? {
+        val text = command.trim()
+        if (text.isEmpty()) return null
+        val match = WEB_SEARCH_TRIGGER_REGEX.matchEntire(text) ?: return null
+        val query = match.groupValues[1].trim().trim('?', '.', '!')
+        if (query.isEmpty()) return null
+        val args = JSONObject().put("query", query)
+        return fastRouteResult("web_search", args, "Deterministic web search pre-router")
+    }
+
+    /** Deterministic pre-router for Amazon.in / Flipkart / India price comparisons. */
+    fun matchShoppingPreRoute(command: String): RouteResult? {
+        val text = command.trim()
+        if (text.isEmpty()) return null
+        if (SHOPPING_EXCLUDE_REGEX.containsMatchIn(text)) return null
+        if (!SHOPPING_TRIGGER_REGEX.containsMatchIn(text)) return null
+        val budget = parseBudgetInr(text)
+        val query = extractShoppingQuery(text)
+        if (query.isEmpty()) return null
+        val args = JSONObject()
+            .put("query", query)
+            .put("max_price_inr", budget ?: JSONObject.NULL)
+        val reason = if (budget != null) {
+            "Deterministic shopping pre-router (budget ₹$budget)"
+        } else {
+            "Deterministic shopping pre-router"
+        }
+        return fastRouteResult("shop_search", args, reason)
+    }
+
+    fun parseBudgetInr(text: String): Int? {
+        val match = BUDGET_REGEX.find(text) ?: return null
+        val rawNumber = match.groupValues[1].replace(",", "").toDoubleOrNull() ?: return null
+        val suffix = match.groupValues[2].lowercase()
+        val value = if (suffix.startsWith("k") || suffix.startsWith("thousand")) {
+            rawNumber * 1000.0
+        } else {
+            rawNumber
+        }
+        val budget = value.toInt()
+        return budget.takeIf { it in 50..100_000_000 }
+    }
+
+    private fun extractShoppingQuery(text: String): String {
+        val stripped = text
+            .replace(Regex("^(?:hey\\s+maddy[,\\s]+|please\\s+)?", RegexOption.IGNORE_CASE), "")
+            .replace(BUDGET_REGEX, " ")
+            .replace(SHOPPING_QUERY_STOP_REGEX, " ")
+            .replace(Regex("\\s+"), " ")
+            .trim(' ', '-', ',', '.', '?', '!')
+        return stripped.ifBlank { text.trim() }
     }
 
     private fun fastRouteResult(name: String, args: JSONObject, reason: String): RouteResult =

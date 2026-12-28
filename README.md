@@ -35,6 +35,8 @@ to `cactus_load`.
 - `set_wifi(state: "on" | "off")` — opens `Settings.Panel.ACTION_WIFI` on Android 10+, falling back to `Settings.ACTION_WIFI_SETTINGS`.
 - `set_bluetooth(state: "on" | "off")` — for `on`, launches `BluetoothAdapter.ACTION_REQUEST_ENABLE` (requires `BLUETOOTH_CONNECT` on Android 12+, requested at runtime); for `off`, opens `Settings.ACTION_BLUETOOTH_SETTINGS`.
 - `wake_maddy_agent(prompt: String)` — Tier 2 2B agent entrypoint for file organization, duplicate finding, PDF search/reading, research, and general conversation (stubbed until Phase 3).
+- `web_search(query: String)` — live web/news lookup with a zero-key DuckDuckGo India default plus optional Serper.dev / Tavily API keys (Debug panel → Search Provider & API Key).
+- `shop_search(query: String, max_price_inr: Int?)` — deterministic India shopping comparison across Amazon.in / Flipkart / Croma listings with an optional INR budget, rendered as a Top-3 card and a short spoken verdict.
 
 The Rust file/duplicate/PDF functions (`find_duplicates`, `organize_files`, `open_pdf`) remain intact in `file_tools.rs` / `pdf.rs` and are detached from Needle 3 for Phase 3.
 

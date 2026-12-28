@@ -46,6 +46,10 @@ class MaddyAgentManager(
         fun onHealthScanReady(report: DeviceHealthScanner.HealthReport)
         fun onToolActivity(label: String?)
         fun onMetricsUpdated(metrics: MaddyLlmEngine.Metrics)
+        fun onShoppingResults(result: ShoppingSearchEngine.ShoppingResult)
+        fun onWebResults(response: WebSearchClient.SearchResponse)
+        fun onShoppingVerdict(verdict: String)
+        fun onWebAnswer(answer: String)
     }
 
     private data class ParsedToolCall(val name: String, val args: JSONObject)
@@ -56,6 +60,10 @@ class MaddyAgentManager(
     private val worker = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "MaddyAgentWorker").apply { isDaemon = true }
     }
+    private val preloadExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "MaddyAgentPreload").apply { isDaemon = true }
+    }
+    private val modelLoadLock = Any()
     private val busy = AtomicBoolean(false)
     private val destroyed = AtomicBoolean(false)
     private val history = ArrayDeque<HistoryTurn>()
@@ -127,6 +135,37 @@ class MaddyAgentManager(
 
     fun isGenerating(): Boolean = busy.get()
 
+    /** Warms the 1.2B model in parallel with live search; no-op if already loaded/busy. */
+    fun preload() {
+        if (destroyed.get() || MaddyLlmEngine.isLoaded()) return
+        preloadExecutor.execute {
+            if (destroyed.get() || busy.get() || MaddyLlmEngine.isLoaded()) return@execute
+            cancelIdleUnload()
+            ensureModelLoaded()
+        }
+    }
+
+    /** Generates a short spoken shopping verdict from the deterministic Top-3 JSON. */
+    fun submitShoppingVerdict(result: ShoppingSearchEngine.ShoppingResult) {
+        if (result.offline || !result.ok || result.items.isEmpty()) return
+        val prompt =
+            "Compare these top 3 Indian shopping results for \"${result.query}\". " +
+                "Reply with a 2-3 sentence spoken-friendly verdict: name the best pick with its " +
+                "price in rupees, then one alternative. Do NOT read or mention raw URLs or links. " +
+                "No markdown or bullet lists.\n" + result.toLlmJson()
+        submitTurn(prompt, VERDICT_SHOPPING)
+    }
+
+    /** Generates a 2-3 sentence web answer from top snippets (raw URLs omitted). */
+    fun submitWebAnswer(response: WebSearchClient.SearchResponse) {
+        if (response.offline || !response.ok || response.results.isEmpty()) return
+        val prompt =
+            "Answer this question in 2-3 short plain-English sentences using ONLY these search " +
+                "snippets. Do NOT read or mention raw URLs or links. No markdown.\n" +
+                "Question: ${response.query}\nSnippets: ${response.toLlmJson(5)}"
+        submitTurn(prompt, VERDICT_WEB)
+    }
+
     /** Explicitly wakes the 1.2B model to explain a compact Phone Health JSON report. */
     fun explainHealthReport(reportJson: String) {
         val prompt =
@@ -138,6 +177,10 @@ class MaddyAgentManager(
 
     /** Handles a user message or `wake_maddy_agent(prompt)` call. */
     fun submitPrompt(rawPrompt: String) {
+        submitTurn(rawPrompt, null)
+    }
+
+    private fun submitTurn(rawPrompt: String, verdictKind: String?) {
         val userPrompt = rawPrompt.trim()
         if (userPrompt.isEmpty()) return
         if (destroyed.get()) return
@@ -150,7 +193,7 @@ class MaddyAgentManager(
         cancelIdleUnload()
         worker.execute {
             try {
-                runTurn(userPrompt)
+                runTurn(userPrompt, verdictKind)
             } catch (error: Throwable) {
                 Log.e(TAG, "Agent turn failed: ${error.message}", error)
                 main.post {
@@ -185,9 +228,10 @@ class MaddyAgentManager(
         MaddyLlmEngine.stop()
         MaddyLlmEngine.unload()
         worker.shutdownNow()
+        preloadExecutor.shutdownNow()
     }
 
-    private fun runTurn(userPrompt: String) {
+    private fun runTurn(userPrompt: String, verdictKind: String? = null) {
         if (!ensureModelLoaded()) return
 
         main.post { listener.onStreamStart() }
@@ -195,11 +239,12 @@ class MaddyAgentManager(
         val firstPrompt = buildChatPrompt(
             userPrompt = userPrompt,
             toolResult = null,
+            systemPrompt = if (verdictKind != null) VERDICT_SYSTEM_PROMPT else SYSTEM_PROMPT,
         )
-        val firstMaxTokens = if (looksLikePdfSummary(userPrompt)) {
-            PDF_SUMMARY_MAX_TOKENS
-        } else {
-            CHAT_MAX_TOKENS
+        val firstMaxTokens = when {
+            looksLikePdfSummary(userPrompt) -> PDF_SUMMARY_MAX_TOKENS
+            verdictKind != null -> VERDICT_MAX_TOKENS
+            else -> CHAT_MAX_TOKENS
         }
 
         val firstStream = StringBuilder()
@@ -214,6 +259,21 @@ class MaddyAgentManager(
             }
         }
         publishMetrics()
+
+        if (verdictKind != null) {
+            val reply = sanitizeOutput(firstOutput).ifBlank {
+                if (verdictKind == VERDICT_SHOPPING) {
+                    "Here are the top shopping picks for your budget."
+                } else {
+                    "Here is what I found online."
+                }
+            }
+            main.post {
+                notifyVerdict(verdictKind, reply)
+                listener.onStreamComplete(reply)
+            }
+            return
+        }
 
         val toolCall = parseToolCall(firstOutput)
         if (toolCall == null) {
@@ -258,7 +318,20 @@ class MaddyAgentManager(
             fallbackSummary(toolCall.name, toolResultJson)
         }
         recordHistory(userPrompt, finalReply)
-        main.post { listener.onStreamComplete(finalReply) }
+        main.post {
+            when (toolCall.name) {
+                "shop_search" -> listener.onShoppingVerdict(finalReply)
+                "web_search" -> listener.onWebAnswer(finalReply)
+            }
+            listener.onStreamComplete(finalReply)
+        }
+    }
+
+    private fun notifyVerdict(kind: String, text: String) {
+        when (kind) {
+            VERDICT_SHOPPING -> listener.onShoppingVerdict(text)
+            VERDICT_WEB -> listener.onWebAnswer(text)
+        }
     }
 
     private fun publishMetrics() {
@@ -297,7 +370,11 @@ class MaddyAgentManager(
         }
     }
 
-    private fun ensureModelLoaded(): Boolean {
+    private fun ensureModelLoaded(): Boolean = synchronized(modelLoadLock) {
+        ensureModelLoadedLocked()
+    }
+
+    private fun ensureModelLoadedLocked(): Boolean {
         if (MaddyLlmEngine.isLoaded()) {
             val name = MaddyLlmEngine.loadedModelName().orEmpty()
             activeModelName = name.ifBlank { activeModelName }
@@ -369,6 +446,14 @@ class MaddyAgentManager(
         "save_note" -> "Saving note…"
         "search_notes" -> "Searching notes…"
         "list_notes" -> "Loading notes…"
+        "web_search" -> {
+            val query = call.args.optString("query").trim()
+            if (query.isEmpty()) "Searching the web…" else "Searching web for \"$query\"…"
+        }
+        "shop_search" -> {
+            val query = call.args.optString("query").trim()
+            if (query.isEmpty()) "Comparing prices…" else "Comparing prices for \"$query\"…"
+        }
         else -> "Running ${call.name}…"
     }
 
@@ -509,6 +594,29 @@ class MaddyAgentManager(
                 .put("summary", report.message)
                 .toString()
         }
+        "web_search" -> {
+            val query = call.args.optString("query").trim()
+            if (WebSearchClient.isOnline(appContext)) preload()
+            val response = WebSearchClient.search(appContext, query, 6)
+            main.post { listener.onWebResults(response) }
+            JSONObject(response.toLlmJson(5))
+                .put("tool", "web_search")
+                .put("ok", response.ok)
+                .put("summary", webSummary(response))
+                .toString()
+        }
+        "shop_search" -> {
+            val query = call.args.optString("query").trim()
+            val maxPrice = optionalInt(call.args, "max_price_inr")
+            if (WebSearchClient.isOnline(appContext)) preload()
+            val result = ShoppingSearchEngine.search(appContext, query, maxPrice)
+            main.post { listener.onShoppingResults(result) }
+            JSONObject(result.toLlmJson())
+                .put("tool", "shop_search")
+                .put("ok", result.ok)
+                .put("summary", shoppingSummary(result))
+                .toString()
+        }
         else -> JSONObject()
             .put("tool", call.name)
             .put("ok", false)
@@ -542,6 +650,31 @@ class MaddyAgentManager(
             obj.put("groups_preview", groupsJson)
         }
         return obj.toString()
+    }
+
+    private fun optionalInt(args: JSONObject, key: String): Int? {
+        if (!args.has(key) || args.isNull(key)) return null
+        return when (val value = args.opt(key)) {
+            is Number -> value.toInt().takeIf { it > 0 }
+            is String -> value.replace(",", "").trim().toIntOrNull()?.takeIf { it > 0 }
+            else -> null
+        }
+    }
+
+    private fun webSummary(response: WebSearchClient.SearchResponse): String {
+        if (response.offline) return "offline"
+        if (!response.ok) return response.error ?: "Web search failed"
+        val top = response.results.firstOrNull()?.title?.take(80).orEmpty()
+        return "${response.results.size} web result(s) from ${response.provider}: $top"
+    }
+
+    private fun shoppingSummary(result: ShoppingSearchEngine.ShoppingResult): String {
+        if (result.offline) return "offline"
+        if (!result.ok || result.items.isEmpty()) return result.error ?: "No matching products found"
+        return result.items.joinToString("; ") { item ->
+            val price = item.priceInr?.let { "₹$it" } ?: "check store"
+            "#${item.rank} ${item.title} (${item.store}, $price)"
+        }
     }
 
     private fun fallbackSummary(toolName: String, toolResultJson: String): String {
@@ -655,11 +788,12 @@ class MaddyAgentManager(
     private fun buildChatPrompt(
         userPrompt: String,
         toolResult: String?,
+        systemPrompt: String = SYSTEM_PROMPT,
     ): String {
         val thinkingModel = isThinkingModel(activeModelName)
         return buildString {
             append("<|im_start|>system\n")
-            append(SYSTEM_PROMPT)
+            append(systemPrompt)
             append("<|im_end|>\n")
             val snapshot = synchronized(history) { history.toList() }
             for (turn in snapshot) {
@@ -725,14 +859,19 @@ class MaddyAgentManager(
         const val MODELS_DIR = "/storage/emulated/0/MaddyControl/models"
         const val IDLE_UNLOAD_MS = 3L * 60L * 1000L
         private const val CHAT_MAX_TOKENS = 192
+        private const val VERDICT_MAX_TOKENS = 150
         private const val PDF_SUMMARY_MAX_TOKENS = 450
         private const val MAX_HISTORY_TURNS = 4
+        private const val VERDICT_SHOPPING = "shop_search"
+        private const val VERDICT_WEB = "web_search"
 
         private val ALLOWED_TOOLS = setOf(
             "find_duplicates",
             "organize_files",
             "search_pdfs",
             "scan_device_health",
+            "web_search",
+            "shop_search",
             "read_pdf_text",
             "open_pdf",
             "set_alarm",
@@ -803,9 +942,16 @@ class MaddyAgentManager(
                 "To run a tool, emit ONLY: <tool_call>{\"name\":\"...\",\"args\":{...}}</tool_call>\n" +
                 "Tools: find_duplicates(folder=\"Downloads\"), organize_files(folder=\"Downloads\"), " +
                 "search_pdfs(query), read_pdf_text(path), open_pdf(path), " +
-                "scan_device_health(), " +
+                "scan_device_health(), web_search(query), shop_search(query,max_price_inr), " +
                 "set_alarm(hour,minute,label), add_reminder(title,delay_minutes,time_hhmm), list_reminders(), " +
                 "save_note(title,body), search_notes(query), list_notes(limit).\n" +
-                "When given tool JSON, summarize it clearly; for SCANNED_OR_EMPTY_PDF say it has no extractable text."
+                "When given tool JSON, summarize it clearly; never read raw URLs aloud; " +
+                "for SCANNED_OR_EMPTY_PDF say it has no extractable text."
+
+        // Verdict turns must answer from supplied data only — never emit tool calls.
+        private const val VERDICT_SYSTEM_PROMPT =
+            "You are Maddy, a helpful assistant. Answer in 2-3 short spoken English sentences " +
+                "using only the supplied data. Never call tools, never read raw URLs or links, " +
+                "and use no markdown or bullet lists."
     }
 }

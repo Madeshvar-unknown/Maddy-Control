@@ -77,6 +77,10 @@ dependencies {
     // Bundled offline Latin OCR for scanned / image-only PDF certificates.
     implementation("com.google.mlkit:text-recognition:16.0.1")
 
+    // Step 5: lightweight live web search, HTML parsing and shopping comparison.
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("org.jsoup:jsoup:1.18.3")
+
     // Offline "Hey Maddy" wake word (openWakeWord ONNX models, arm64-v8a native runtime).
     // Models live in app/src/main/assets/ (melspectrogram.onnx, embedding_model.onnx, and
     // needle3.cact are fetched at build time by CI; hey_maddy.onnx is provided locally).

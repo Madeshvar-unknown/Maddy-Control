@@ -21,6 +21,8 @@ pub const ALLOWED_TOOLS: &[&str] = &[
     "find_duplicates",
     "search_pdfs",
     "scan_device_health",
+    "web_search",
+    "shop_search",
     "set_alarm",
     "add_reminder",
     "save_note",
@@ -36,11 +38,12 @@ Pick the single best matching device tool for the user's command. \
 Use set_alarm for alarms, add_reminder for reminders, save_note/search_notes for notes, \
 find_duplicates for duplicate scans, search_pdfs to find, locate, pull up, or share PDFs/certificates, \
 and scan_device_health for phone health, battery drain, RAM, temperature, or active app questions. \
-Use wake_maddy_agent only for organizing files, summarizing/reading PDF contents, research, or general chat. \
+Use web_search for searching the web, Google, or latest news, and shop_search for Amazon.in/Flipkart prices or shopping comparisons in India. \
+Use wake_maddy_agent only for organizing files, summarizing/reading PDF contents, or general chat. \
 Keep argument values faithful to what the user said.";
 
 #[cfg(target_os = "android")]
-const TOOL_INDEX_FILENAME: &str = "needle3_tools_v2.idx";
+const TOOL_INDEX_FILENAME: &str = "needle3_tools_v3.idx";
 #[cfg(target_os = "android")]
 const MAX_NEW_TOKENS: i32 = 256;
 #[cfg(target_os = "android")]
@@ -160,6 +163,40 @@ pub fn tool_schemas_json() -> &'static str {
       "type": "object",
       "properties": {},
       "required": []
+    }
+  },
+  {
+    "name": "web_search",
+    "description": "Search the live web, Google, look up current information, or read latest news online.",
+    "triggers": ["(?i)\\b(search (the )?web for|search online for|google|look up|latest news on|search for)\\b"],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "The web search query."
+        }
+      },
+      "required": ["query"]
+    }
+  },
+  {
+    "name": "shop_search",
+    "description": "Compare live product prices in India across Amazon.in, Flipkart, and web stores, optionally under an INR budget.",
+    "triggers": ["(?i)\\b(best .* under|price of|price for|compare .* price|amazon|flipkart|buy|cheapest)\\b"],
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Product name or shopping query."
+        },
+        "max_price_inr": {
+          "type": "integer",
+          "description": "Optional maximum budget in Indian rupees."
+        }
+      },
+      "required": ["query"]
     }
   },
   {
@@ -445,6 +482,52 @@ fn normalize_tool_call(raw: &Value) -> Option<ToolCall> {
                     _ => "find",
                 };
                 map.insert("action".to_string(), Value::String(normalized.to_string()));
+            }
+            "web_search" => {
+                let query = map
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default();
+                if query.is_empty() {
+                    return None;
+                }
+                map.insert("query".to_string(), Value::String(query.to_string()));
+            }
+            "shop_search" => {
+                let query = map
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default();
+                if query.is_empty() {
+                    return None;
+                }
+                map.insert("query".to_string(), Value::String(query.to_string()));
+                match map.get("max_price_inr").cloned() {
+                    Some(Value::Number(n)) => {
+                        let budget = n.as_i64().unwrap_or(0);
+                        if budget > 0 {
+                            map.insert("max_price_inr".to_string(), Value::from(budget));
+                        } else {
+                            map.remove("max_price_inr");
+                        }
+                    }
+                    Some(Value::String(s)) => {
+                        let cleaned: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+                        match cleaned.parse::<i64>() {
+                            Ok(budget) if budget > 50 => {
+                                map.insert("max_price_inr".to_string(), Value::from(budget));
+                            }
+                            _ => {
+                                map.remove("max_price_inr");
+                            }
+                        }
+                    }
+                    _ => {
+                        map.remove("max_price_inr");
+                    }
+                }
             }
             "set_alarm" => {
                 let hour = map.get("hour").and_then(Value::as_i64)?;
@@ -881,7 +964,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_schema_declares_twelve_tools_and_constraints() {
+    fn tool_schema_declares_fourteen_tools_and_constraints() {
         let parsed: Value = serde_json::from_str(tool_schemas_json()).expect("valid tool JSON");
         let tools = parsed.as_array().expect("tool list");
         let names: Vec<&str> = tools
@@ -889,10 +972,12 @@ mod tests {
             .filter_map(|t| t.get("name").and_then(Value::as_str))
             .collect();
         assert_eq!(names, ALLOWED_TOOLS);
-        assert_eq!(names.len(), 12);
+        assert_eq!(names.len(), 14);
         assert!(names.contains(&"find_duplicates"));
         assert!(names.contains(&"search_pdfs"));
         assert!(names.contains(&"scan_device_health"));
+        assert!(names.contains(&"web_search"));
+        assert!(names.contains(&"shop_search"));
         assert!(names.contains(&"set_alarm"));
         assert!(names.contains(&"add_reminder"));
         assert!(names.contains(&"save_note"));
