@@ -68,6 +68,10 @@ android {
         // and AssetFileDescriptor.length reports the exact file size.
         noCompress += "cact"
     }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
 }
 
 dependencies {
@@ -85,4 +89,6 @@ dependencies {
     // Models live in app/src/main/assets/ (melspectrogram.onnx, embedding_model.onnx, and
     // needle3.cact are fetched at build time by CI; hey_maddy.onnx is provided locally).
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
+
+    testImplementation("junit:junit:4.13.2")
 }

@@ -277,15 +277,24 @@ class MaddyAgentManager(
 
         val toolCall = parseToolCall(firstOutput)
         if (toolCall == null) {
-            val reply = sanitizeOutput(firstOutput).ifBlank { "Stopped." }
-            recordHistory(userPrompt, reply)
+            val cleaned = sanitizeOutput(firstOutput)
+            val reply = if (cleaned.isNotBlank()) {
+                cleaned
+            } else {
+                describeBlankOutput(firstOutput)
+            }
+            if (cleaned.isNotBlank()) {
+                recordHistory(userPrompt, reply)
+            } else {
+                Log.w(TAG, "Blank 1.2B output: $reply")
+            }
             main.post { listener.onStreamComplete(reply) }
             return
         }
 
         main.post { listener.onToolActivity(toolActivityLabel(toolCall)) }
         val toolResultJson = try {
-            executeTool(toolCall)
+            executeTool(toolCall, userPrompt)
         } finally {
             main.post { listener.onToolActivity(null) }
         }
@@ -457,7 +466,23 @@ class MaddyAgentManager(
         else -> "Running ${call.name}…"
     }
 
-    private fun executeTool(call: ParsedToolCall): String = when (call.name) {
+    private fun describeBlankOutput(rawOutput: String): String {
+        val metrics = MaddyLlmEngine.getLastMetrics()
+        if (MaddyLlmEngine.wasCancelled() || metrics?.cancelled == true) {
+            return "Stopped."
+        }
+        val nativeErr = metrics?.error?.takeIf { it.isNotBlank() }
+        val engineErr = MaddyLlmEngine.lastFailureReason()?.takeIf { it.isNotBlank() }
+        return when {
+            nativeErr != null -> "1.2B error: $nativeErr"
+            engineErr != null -> "1.2B error: $engineErr"
+            metrics != null && metrics.tokens == 0 -> "1.2B error: 0 tokens generated (check model/template)"
+            rawOutput.isNotBlank() -> "1.2B error: empty response after stripping tags"
+            else -> "1.2B error: 0 tokens generated (check model/template)"
+        }
+    }
+
+    private fun executeTool(call: ParsedToolCall, userPrompt: String): String = when (call.name) {
         "find_duplicates" -> {
             val folder = call.args.optString("folder", "Downloads").ifBlank { "Downloads" }
             val search = actions.findDuplicates(folder)
@@ -533,30 +558,48 @@ class MaddyAgentManager(
                 .toString()
         }
         "set_alarm" -> {
-            val hour = call.args.optInt("hour", -1)
-            val minute = call.args.optInt("minute", 0)
-            val label = call.args.optString("label", "")
-            val report = actions.setAlarm(hour, minute, label)
-            JSONObject()
-                .put("tool", "set_alarm")
-                .put("ok", report.ok)
-                .put("summary", report.message)
-                .toString()
+            if (!NeedleRouter.hasTimeExpression(userPrompt)) {
+                JSONObject()
+                    .put("tool", "set_alarm")
+                    .put("ok", false)
+                    .put("summary", "What time should I set the alarm for?")
+                    .toString()
+            } else {
+                val hour = call.args.optInt("hour", -1)
+                val minute = call.args.optInt("minute", 0)
+                val rawLabel = call.args.optString("label", "")
+                val safeLabel = NeedleRouter.sanitizeAlarmLabel(rawLabel, userPrompt)
+                val report = actions.setAlarm(hour, minute, safeLabel)
+                JSONObject()
+                    .put("tool", "set_alarm")
+                    .put("ok", report.ok)
+                    .put("summary", report.message)
+                    .toString()
+            }
         }
         "add_reminder" -> {
-            val title = call.args.optString("title", "Reminder")
-            val delay = if (call.args.has("delay_minutes") && !call.args.isNull("delay_minutes")) {
-                call.args.optInt("delay_minutes").takeIf { it > 0 }
+            if (!NeedleRouter.hasTimeExpression(userPrompt)) {
+                JSONObject()
+                    .put("tool", "add_reminder")
+                    .put("ok", false)
+                    .put("summary", "What time should I set the reminder for?")
+                    .toString()
             } else {
-                null
+                val rawTitle = call.args.optString("title", "Reminder")
+                val safeTitle = NeedleRouter.sanitizeAlarmLabel(rawTitle, userPrompt).ifBlank { "Reminder" }
+                val delay = if (call.args.has("delay_minutes") && !call.args.isNull("delay_minutes")) {
+                    call.args.optInt("delay_minutes").takeIf { it > 0 }
+                } else {
+                    null
+                }
+                val hhmm = call.args.optString("time_hhmm").takeIf { it.isNotBlank() }
+                val report = actions.addReminder(safeTitle, delay, hhmm)
+                JSONObject()
+                    .put("tool", "add_reminder")
+                    .put("ok", report.ok)
+                    .put("summary", report.message)
+                    .toString()
             }
-            val hhmm = call.args.optString("time_hhmm").takeIf { it.isNotBlank() }
-            val report = actions.addReminder(title, delay, hhmm)
-            JSONObject()
-                .put("tool", "add_reminder")
-                .put("ok", report.ok)
-                .put("summary", report.message)
-                .toString()
         }
         "list_reminders" -> {
             val report = actions.listReminders()
@@ -909,6 +952,11 @@ class MaddyAgentManager(
 
         private val STOP_TOKEN_REGEX = Regex("<\\|(?:im_end|endoftext)\\|>|</s>")
 
+        private val STYLE_TAG_REGEX = Regex(
+            "\\[(?:calm|excited|soft|slow_low)\\]",
+            setOf(RegexOption.IGNORE_CASE),
+        )
+
         /** Only known reasoning/thinking checkpoints get the empty `<think>` prefill. */
         fun isThinkingModel(modelFileName: String?): Boolean {
             val lower = modelFileName?.lowercase(Locale.US) ?: return false
@@ -919,7 +967,7 @@ class MaddyAgentManager(
                 lower.contains("reasoning")
         }
 
-        /** Strips `<think>...</think>`, `<tool_call>...</tool_call>`, and stop markers. */
+        /** Strips `<think>...</think>`, `<tool_call>...</tool_call>`, stop markers, and optional style tags. */
         fun sanitizeOutput(text: String): String {
             var clean = THINK_BLOCK_REGEX.replace(text, "")
             val openThink = clean.indexOf("<think>", ignoreCase = true)
@@ -933,7 +981,14 @@ class MaddyAgentManager(
             if (openPythonic >= 0) clean = clean.substring(0, openPythonic)
             clean = clean.replace("<|tool_call_end|>", "", ignoreCase = true)
             clean = STOP_TOKEN_REGEX.replace(clean, "")
-            return clean.trim()
+            clean = clean.trim()
+            if (clean.isNotEmpty()) {
+                val withoutStyleTags = STYLE_TAG_REGEX.replace(clean, "").replace(Regex("[ \\t]{2,}"), " ").trim()
+                if (withoutStyleTags.isNotEmpty()) {
+                    clean = withoutStyleTags
+                }
+            }
+            return clean
         }
 
         // Ultra-short so initial prompt eval finishes under 1 s on Cortex-A720.

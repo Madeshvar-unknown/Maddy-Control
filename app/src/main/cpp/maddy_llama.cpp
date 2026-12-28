@@ -52,6 +52,30 @@ int32_t g_last_gen_tokens = 0;
 int32_t g_last_prefix_reused = 0;
 int32_t g_last_prompt_eval = 0;
 int32_t g_active_threads = kDefaultThreads;
+bool g_last_cancelled = false;
+std::string g_last_error;
+
+void set_last_error(const std::string& error, bool cancelled = false) {
+    std::lock_guard<std::mutex> lock(g_metrics_mutex);
+    g_last_error = error;
+    g_last_cancelled = cancelled;
+}
+
+std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default: out += c; break;
+        }
+    }
+    return out;
+}
 
 // Pin the current thread to the top 4 highest-frequency (Cortex-A720) cores
 // when allowed by the kernel/SELinux. Fails gracefully if restricted.
@@ -233,7 +257,9 @@ void store_metrics(
     int32_t gen_tokens,
     int32_t prefix_reused,
     int32_t prompt_eval,
-    int32_t threads
+    int32_t threads,
+    bool cancelled,
+    const std::string& error
 ) {
     std::lock_guard<std::mutex> lock(g_metrics_mutex);
     g_last_ttft_ms = ttft_ms;
@@ -243,6 +269,8 @@ void store_metrics(
     g_last_prefix_reused = prefix_reused;
     g_last_prompt_eval = prompt_eval;
     g_active_threads = threads;
+    g_last_cancelled = cancelled;
+    g_last_error = error;
 }
 
 std::string jstring_to_std(JNIEnv* env, jstring value) {
@@ -336,22 +364,36 @@ Java_com_maddy_control_MaddyLlmEngine_nativeGenerateStream(
 
     const std::string prompt = jstring_to_std(env, prompt_jstr);
     g_stop_requested.store(false);
+    set_last_error("", false);
 
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (!g_model || !g_ctx || prompt.empty()) {
-        LOGW("nativeGenerateStream skipped (model loaded=%d, prompt empty=%d)",
-             g_model != nullptr && g_ctx != nullptr, prompt.empty());
+    if (!g_model || !g_ctx) {
+        LOGW("nativeGenerateStream skipped: model not loaded");
+        set_last_error("model not loaded", false);
+        return;
+    }
+    if (prompt.empty()) {
+        LOGW("nativeGenerateStream skipped: prompt is empty");
+        set_last_error("prompt is empty", false);
         return;
     }
 
     const llama_vocab* vocab = llama_model_get_vocab(g_model);
     if (!vocab) {
         LOGE("Model has no vocabulary");
+        set_last_error("model has no vocabulary", false);
         return;
     }
 
     const auto t_start = std::chrono::steady_clock::now();
     pin_current_thread_to_big_cores();
+
+    // Avoid double BOS if the prompt already starts with an explicit BOS marker.
+    const bool has_explicit_bos =
+        prompt.rfind("<|startoftext|>", 0) == 0 ||
+        prompt.rfind("<|begin_of_text|>", 0) == 0 ||
+        prompt.rfind("<s>", 0) == 0;
+    const bool add_special = !has_explicit_bos;
 
     // First pass sizes the token buffer; parse_special recognizes ChatML & <think> markers.
     const int32_t needed = -llama_tokenize(
@@ -360,11 +402,12 @@ Java_com_maddy_control_MaddyLlmEngine_nativeGenerateStream(
         static_cast<int32_t>(prompt.size()),
         nullptr,
         0,
-        true,
+        add_special,
         true
     );
     if (needed <= 0) {
-        LOGE("Tokenization failed for prompt");
+        LOGE("Tokenization failed for prompt (needed=%d)", needed);
+        set_last_error("prompt tokenize failed", false);
         return;
     }
 
@@ -375,11 +418,12 @@ Java_com_maddy_control_MaddyLlmEngine_nativeGenerateStream(
         static_cast<int32_t>(prompt.size()),
         tokens.data(),
         static_cast<int32_t>(tokens.size()),
-        true,
+        add_special,
         true
     );
     if (actual < 0) {
         LOGE("Tokenization second pass failed (%d)", actual);
+        set_last_error("prompt tokenize failed", false);
         return;
     }
     tokens.resize(static_cast<size_t>(actual));
@@ -418,16 +462,19 @@ Java_com_maddy_control_MaddyLlmEngine_nativeGenerateStream(
     const int32_t prompt_eval_count = static_cast<int32_t>(tokens.size() - common_prefix);
     for (size_t offset = common_prefix; offset < tokens.size(); offset += static_cast<size_t>(n_batch)) {
         if (g_stop_requested.load()) {
-            g_cached_tokens.assign(tokens.begin(), tokens.begin() + static_cast<ptrdiff_t>(offset));
+            reset_kv_cache_locked();
+            set_last_error("", true);
             return;
         }
         const int32_t chunk = static_cast<int32_t>(
             std::min(static_cast<size_t>(n_batch), tokens.size() - offset)
         );
         llama_batch batch = llama_batch_get_one(tokens.data() + offset, chunk);
-        if (llama_decode(g_ctx, batch) != 0) {
-            LOGE("Prompt prefill llama_decode failed");
+        const int rc = llama_decode(g_ctx, batch);
+        if (rc != 0) {
+            LOGE("Prompt prefill llama_decode failed (rc=%d)", rc);
             reset_kv_cache_locked();
+            set_last_error("prompt prefill llama_decode failed (rc=" + std::to_string(rc) + ")", false);
             return;
         }
     }
@@ -452,6 +499,13 @@ Java_com_maddy_control_MaddyLlmEngine_nativeGenerateStream(
     auto t_first_token = t_start;
     auto t_last_token = t_start;
     int32_t gen_tokens = 0;
+
+    bool decode_failed = false;
+    std::string run_error;
+
+    if (steps <= 0) {
+        run_error = "context limit reached before generation";
+    }
 
     for (int32_t step = 0; step < steps; ++step) {
         if (g_stop_requested.load()) break;
@@ -506,15 +560,27 @@ Java_com_maddy_control_MaddyLlmEngine_nativeGenerateStream(
         if (g_stop_requested.load()) break;
 
         llama_batch batch = llama_batch_get_one(&next, 1);
-        if (llama_decode(g_ctx, batch) != 0) {
-            LOGE("Generation llama_decode failed at step %d", step);
+        const int rc = llama_decode(g_ctx, batch);
+        if (rc != 0) {
+            LOGE("Generation llama_decode failed at step %d (rc=%d)", step, rc);
             reset_kv_cache_locked();
+            decode_failed = true;
+            run_error = "generation llama_decode failed at step " + std::to_string(step) +
+                " (rc=" + std::to_string(rc) + ")";
             break;
         }
         g_cached_tokens.push_back(next);
     }
 
-    if (!g_stop_requested.load() && emitted_bytes < generated_total.size()) {
+    const bool cancelled = g_stop_requested.load();
+    if (cancelled) {
+        // Clear KV cache after an aborted turn so the next turn starts cleanly.
+        reset_kv_cache_locked();
+    } else if (!decode_failed && gen_tokens == 0 && run_error.empty()) {
+        run_error = "0 tokens generated (check model/template)";
+    }
+
+    if (!cancelled && emitted_bytes < generated_total.size()) {
         const size_t stop_pos = find_stop_string(generated_total);
         const size_t final_end = stop_pos != std::string::npos ? stop_pos : generated_total.size();
         if (final_end > emitted_bytes) {
@@ -549,10 +615,12 @@ Java_com_maddy_control_MaddyLlmEngine_nativeGenerateStream(
         gen_tokens,
         static_cast<int32_t>(common_prefix),
         prompt_eval_count,
-        g_active_threads
+        g_active_threads,
+        cancelled,
+        run_error
     );
-    LOGI("Metrics: TTFT=%.1f ms (pp=%.2f tok/s), decode=%.2f tok/s (%d tok in %.1f ms, threads=%d, kv_reused=%zu, prompt_eval=%d)",
-         ttft_ms, pp_tok_per_s, tok_per_s, gen_tokens, decode_ms, g_active_threads, common_prefix, prompt_eval_count);
+    LOGI("Metrics: TTFT=%.1f ms (pp=%.2f tok/s), decode=%.2f tok/s (%d tok in %.1f ms, threads=%d, kv_reused=%zu, prompt_eval=%d, cancelled=%d, err=%s)",
+         ttft_ms, pp_tok_per_s, tok_per_s, gen_tokens, decode_ms, g_active_threads, common_prefix, prompt_eval_count, cancelled, run_error.c_str());
 
     llama_sampler_free(sampler);
 }
@@ -581,6 +649,8 @@ Java_com_maddy_control_MaddyLlmEngine_nativeGetLastMetrics(JNIEnv* env, jobject 
     int32_t prefix_reused;
     int32_t prompt_eval;
     int32_t threads;
+    bool cancelled;
+    std::string error;
     {
         std::lock_guard<std::mutex> lock(g_metrics_mutex);
         ttft_ms = g_last_ttft_ms;
@@ -590,19 +660,24 @@ Java_com_maddy_control_MaddyLlmEngine_nativeGetLastMetrics(JNIEnv* env, jobject 
         prefix_reused = g_last_prefix_reused;
         prompt_eval = g_last_prompt_eval;
         threads = g_active_threads;
+        cancelled = g_last_cancelled;
+        error = g_last_error;
     }
-    char json[320];
+    const std::string escaped_error = json_escape(error);
+    char json[512];
     std::snprintf(
         json,
         sizeof(json),
-        "{\"ttft_ms\":%.1f,\"pp_tok_per_s\":%.2f,\"tok_per_s\":%.2f,\"tokens\":%d,\"prefix_reused\":%d,\"prompt_eval\":%d,\"threads\":%d}",
+        "{\"ttft_ms\":%.1f,\"pp_tok_per_s\":%.2f,\"tok_per_s\":%.2f,\"tokens\":%d,\"prefix_reused\":%d,\"prompt_eval\":%d,\"threads\":%d,\"cancelled\":%s,\"error\":\"%s\"}",
         ttft_ms,
         pp_tok_per_s,
         tok_per_s,
         gen_tokens,
         prefix_reused,
         prompt_eval,
-        threads
+        threads,
+        cancelled ? "true" : "false",
+        escaped_error.c_str()
     );
     return env->NewStringUTF(json);
 }

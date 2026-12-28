@@ -28,6 +28,8 @@ object MaddyLlmEngine {
         val promptEval: Int,
         val ppTokPerSec: Double = 0.0,
         val threads: Int = DEFAULT_THREADS,
+        val cancelled: Boolean = false,
+        val error: String? = null,
     )
 
     /** Invoked from native C++ code for each complete UTF-8/UTF-16 token piece. */
@@ -44,6 +46,8 @@ object MaddyLlmEngine {
 
     @Volatile private var modelLoaded = false
     @Volatile private var currentModelPath: String? = null
+    @Volatile private var cancelRequested = false
+    @Volatile private var lastFailureReason: String? = null
 
     init {
         val result = runCatching { System.loadLibrary("maddy_llama") }
@@ -120,6 +124,10 @@ object MaddyLlmEngine {
         }
     }
 
+    fun wasCancelled(): Boolean = cancelRequested
+
+    fun lastFailureReason(): String? = lastFailureReason
+
     /**
      * Synchronous streaming decode for background agent loops that need to
      * inspect the completed output for `<tool_call>` blocks.
@@ -129,7 +137,16 @@ object MaddyLlmEngine {
         maxTokens: Int = DEFAULT_MAX_TOKENS,
         onToken: (String) -> Unit,
     ): String {
-        if (!nativeLoaded || !modelLoaded) return ""
+        cancelRequested = false
+        lastFailureReason = null
+        if (!nativeLoaded) {
+            lastFailureReason = nativeLoadError ?: "native library unavailable"
+            return ""
+        }
+        if (!modelLoaded) {
+            lastFailureReason = "model not loaded"
+            return ""
+        }
         val builder = StringBuilder()
         runCatching {
             nativeGenerateStream(prompt, maxTokens) { token ->
@@ -137,6 +154,7 @@ object MaddyLlmEngine {
                 onToken(token)
             }
         }.onFailure { error ->
+            lastFailureReason = error.message ?: error.toString()
             Log.e(TAG, "nativeGenerateStream failed: ${error.message}", error)
         }
         return builder.toString()
@@ -144,6 +162,7 @@ object MaddyLlmEngine {
 
     /** Requests immediate cancellation of an in-flight generation. */
     fun stop() {
+        cancelRequested = true
         if (!nativeLoaded) return
         runCatching { nativeStop() }
             .onFailure { Log.w(TAG, "nativeStop failed: ${it.message}") }
@@ -162,6 +181,7 @@ object MaddyLlmEngine {
         if (!nativeLoaded) return null
         val raw = runCatching { nativeGetLastMetrics() }.getOrNull() ?: return null
         val json = runCatching { org.json.JSONObject(raw) }.getOrNull() ?: return null
+        val err = json.optString("error").takeIf { it.isNotBlank() && it != "null" }
         return Metrics(
             ttftMs = json.optDouble("ttft_ms", 0.0),
             tokPerSec = json.optDouble("tok_per_s", 0.0),
@@ -170,6 +190,8 @@ object MaddyLlmEngine {
             promptEval = json.optInt("prompt_eval", 0),
             ppTokPerSec = json.optDouble("pp_tok_per_s", 0.0),
             threads = json.optInt("threads", DEFAULT_THREADS),
+            cancelled = json.optBoolean("cancelled", false),
+            error = err,
         )
     }
 

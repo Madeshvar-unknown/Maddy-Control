@@ -91,6 +91,13 @@ class MainActivity : Activity() {
     private var streamingBubbleText: TextView? = null
     private var toolBadgeRow: LinearLayout? = null
     private var lastUserBubbleText: String? = null
+
+    private data class PendingTimeSlot(
+        val isReminder: Boolean,
+        val originalPrompt: String,
+        val savedTitle: String = "",
+    )
+    private var pendingTimeSlot: PendingTimeSlot? = null
     private var pendingShoppingVerdictUi: ((String) -> Unit)? = null
     private var pendingWebAnswerUi: ((String) -> Unit)? = null
 
@@ -2480,6 +2487,36 @@ class MainActivity : Activity() {
         inputView.setText("")
         addBubble(LABEL_YOU, text)
 
+        // Complete a pending alarm/reminder time slot directly without calling Needle 3 or 1.2B.
+        val slot = pendingTimeSlot
+        if (slot != null) {
+            val clock = NeedleRouter.parseClockTime(text)
+            val delay = if (slot.isReminder) NeedleRouter.parseDelayMinutes(text) else null
+            if (clock != null || delay != null) {
+                pendingTimeSlot = null
+                worker.execute {
+                    val outcome = if (slot.isReminder) {
+                        val title = slot.savedTitle.ifBlank { "Reminder" }
+                        val report = if (delay != null) {
+                            actions.addReminder(title, delayMinutes = delay, timeHhmm = null)
+                        } else {
+                            val hhmm = String.format(Locale.US, "%02d:%02d", clock!!.hour, clock.minute)
+                            actions.addReminder(title, delayMinutes = null, timeHhmm = hhmm)
+                        }
+                        Outcome(log = "${report.log} [slot]", message = report.message)
+                    } else {
+                        val report = actions.setAlarm(clock!!.hour, clock.minute, slot.savedTitle)
+                        Outcome(log = "${report.log} [slot]", message = report.message)
+                    }
+                    main.post { finishWithReply(outcome) }
+                }
+                return
+            } else {
+                // User moved on to a different command; drop the pending slot.
+                pendingTimeSlot = null
+            }
+        }
+
         // Phone health / battery / RAM phrases run the deterministic pre-router
         // first even on the chat tab so the card renders at ~50 MB RAM without
         // waking the 1.2B model (unless the user explicitly asked "explain").
@@ -2695,33 +2732,71 @@ class MainActivity : Activity() {
                     )
                 }
             }
+            "ask_alarm_time" -> {
+                val prompt = call.arguments.optString("prompt", lastUserBubbleText.orEmpty())
+                pendingTimeSlot = PendingTimeSlot(isReminder = false, originalPrompt = prompt)
+                Outcome(
+                    log = "ask_alarm_time [$scoreText] -> awaiting user time",
+                    message = "What time should I set the alarm for?",
+                )
+            }
+            "ask_reminder_time" -> {
+                val prompt = call.arguments.optString("prompt", lastUserBubbleText.orEmpty())
+                val rawTitle = call.arguments.optString("title", "")
+                val safeTitle = NeedleRouter.sanitizeAlarmLabel(rawTitle, prompt)
+                pendingTimeSlot = PendingTimeSlot(isReminder = true, originalPrompt = prompt, savedTitle = safeTitle)
+                Outcome(
+                    log = "ask_reminder_time [$scoreText] -> awaiting user time",
+                    message = "What time should I set the reminder for?",
+                )
+            }
             "set_alarm" -> {
-                val hour = call.arguments.optInt("hour", -1)
-                val minute = call.arguments.optInt("minute", 0)
-                val label = call.arguments.optString("label", "")
-                val result = actions.setAlarm(hour, minute, label)
-                Outcome(log = "${result.log} [$scoreText]", message = result.message)
+                val rawPrompt = lastUserBubbleText.orEmpty()
+                if (!NeedleRouter.hasTimeExpression(rawPrompt)) {
+                    pendingTimeSlot = PendingTimeSlot(isReminder = false, originalPrompt = rawPrompt)
+                    Outcome(
+                        log = "set_alarm blocked [$scoreText]: missing time in user prompt",
+                        message = "What time should I set the alarm for?",
+                    )
+                } else {
+                    val hour = call.arguments.optInt("hour", -1)
+                    val minute = call.arguments.optInt("minute", 0)
+                    val rawLabel = call.arguments.optString("label", "")
+                    val safeLabel = NeedleRouter.sanitizeAlarmLabel(rawLabel, rawPrompt)
+                    val result = actions.setAlarm(hour, minute, safeLabel)
+                    Outcome(log = "${result.log} [$scoreText]", message = result.message)
+                }
             }
             "add_reminder" -> {
-                val title = call.arguments.optString("title", "Reminder")
-                val delay = if (call.arguments.has("delay_minutes") && !call.arguments.isNull("delay_minutes")) {
-                    call.arguments.optInt("delay_minutes").takeIf { it > 0 }
+                val rawPrompt = lastUserBubbleText.orEmpty()
+                if (!NeedleRouter.hasTimeExpression(rawPrompt)) {
+                    pendingTimeSlot = PendingTimeSlot(isReminder = true, originalPrompt = rawPrompt)
+                    Outcome(
+                        log = "add_reminder blocked [$scoreText]: missing time in user prompt",
+                        message = "What time should I set the reminder for?",
+                    )
                 } else {
-                    null
-                }
-                val hhmm = call.arguments.optString("time_hhmm").takeIf { it.isNotBlank() }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                    !hasPermission(Manifest.permission.POST_NOTIFICATIONS)
-                ) {
-                    main.post {
-                        requestPermissions(
-                            arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-                            REQUEST_NOTIFICATIONS,
-                        )
+                    val rawTitle = call.arguments.optString("title", "Reminder")
+                    val safeTitle = NeedleRouter.sanitizeAlarmLabel(rawTitle, rawPrompt).ifBlank { "Reminder" }
+                    val delay = if (call.arguments.has("delay_minutes") && !call.arguments.isNull("delay_minutes")) {
+                        call.arguments.optInt("delay_minutes").takeIf { it > 0 }
+                    } else {
+                        null
                     }
+                    val hhmm = call.arguments.optString("time_hhmm").takeIf { it.isNotBlank() }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        !hasPermission(Manifest.permission.POST_NOTIFICATIONS)
+                    ) {
+                        main.post {
+                            requestPermissions(
+                                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                                REQUEST_NOTIFICATIONS,
+                            )
+                        }
+                    }
+                    val result = actions.addReminder(safeTitle, delay, hhmm)
+                    Outcome(log = "${result.log} [$scoreText]", message = result.message)
                 }
-                val result = actions.addReminder(title, delay, hhmm)
-                Outcome(log = "${result.log} [$scoreText]", message = result.message)
             }
             "list_reminders" -> {
                 val result = actions.listReminders()

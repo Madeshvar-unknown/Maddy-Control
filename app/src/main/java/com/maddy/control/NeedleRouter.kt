@@ -58,8 +58,21 @@ object NeedleRouter {
         RegexOption.IGNORE_CASE,
     )
     private val TIME_TOKEN_REGEX = Regex(
-        "\\b(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm|a\\.m\\.|p\\.m\\.)?\\b",
+        "(?<![\\d:.])(\\d{1,2})(?:[:.](\\d{2}))?\\s*(a\\.m\\.?|p\\.m\\.?|am|pm)?(?![A-Za-z])",
         RegexOption.IGNORE_CASE,
+    )
+    private val HALF_PAST_REGEX = Regex(
+        "\\bhalf\\s+past\\s+(\\d{1,2})(?:\\s*(a\\.m\\.?|p\\.m\\.?|am|pm))?(?![A-Za-z])",
+        RegexOption.IGNORE_CASE,
+    )
+    private val TIME_HINT_REGEX = Regex(
+        "\\b(?:a\\.m\\.?|p\\.m\\.?|am|pm|morning|evening|afternoon|noon|midnight|tonight|half\\s+past)\\b|\\bin\\s+\\d+\\s*(?:minutes?|mins?|min|hours?|hrs?|hr)\\b|\\d{1,2}[:.]\\d{2}",
+        RegexOption.IGNORE_CASE,
+    )
+    private val LABEL_STOP_WORDS = setOf(
+        "a", "an", "the", "my", "to", "for", "at", "on", "in", "of", "and",
+        "set", "alarm", "reminder", "remind", "me", "wake", "up", "tomorrow", "tommorow",
+        "today", "tonight", "morning", "evening", "afternoon", "am", "pm", "please", "hey", "maddy",
     )
     private val DELAY_REGEX = Regex(
         "\\bin\\s+(\\d+)\\s*(minutes?|mins?|min|hours?|hrs?|hr)\\b",
@@ -624,7 +637,14 @@ object NeedleRouter {
 
     private fun matchAlarmPreRoute(text: String): RouteResult? {
         if (!ALARM_TRIGGER_REGEX.containsMatchIn(text)) return null
-        val time = parseClockTime(text) ?: return null
+        val time = parseClockTime(text)
+        if (time == null) {
+            return fastRouteResult(
+                "ask_alarm_time",
+                JSONObject().put("prompt", text),
+                "Deterministic alarm pre-router (missing time)",
+            )
+        }
         val (hour, minute, matchedSpan) = time
         val label = extractAlarmLabel(text, matchedSpan)
         val args = JSONObject()
@@ -654,7 +674,16 @@ object NeedleRouter {
             return fastRouteResult("add_reminder", args, "Deterministic reminder delay pre-router")
         }
 
-        val clock = parseClockTime(text) ?: return null
+        val clock = parseClockTime(text)
+        if (clock == null) {
+            return fastRouteResult(
+                "ask_reminder_time",
+                JSONObject()
+                    .put("prompt", text)
+                    .put("title", cleanReminderTitle(text)),
+                "Deterministic reminder pre-router (missing time)",
+            )
+        }
         val (hour, minute, matchedSpan) = clock
         val hhmm = String.format("%02d:%02d", hour, minute)
         val title = cleanReminderTitle(
@@ -704,12 +733,69 @@ object NeedleRouter {
         return null
     }
 
-    private data class ParsedClock(val hour: Int, val minute: Int, val range: IntRange)
+    data class ParsedClock(val hour: Int, val minute: Int, val range: IntRange)
 
-    private fun parseClockTime(text: String): ParsedClock? {
+    /** Returns true if [text] contains an explicit time or relative delay expression. */
+    fun hasTimeExpression(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        return parseClockTime(trimmed) != null ||
+            DELAY_REGEX.containsMatchIn(trimmed) ||
+            TIME_HINT_REGEX.containsMatchIn(trimmed)
+    }
+
+    /**
+     * Rejects hallucinated alarm/reminder labels from `Needle 3` (e.g. `"Buy groceries"`)
+     * that do not appear in the user's original prompt.
+     */
+    fun sanitizeAlarmLabel(candidateLabel: String?, userPrompt: String): String {
+        val candidate = candidateLabel?.trim().orEmpty()
+        if (candidate.isEmpty()) return ""
+        val promptLower = userPrompt.lowercase()
+        val candidateLower = candidate.lowercase()
+        if (promptLower.contains(candidateLower)) return candidate
+
+        val candidateWords = candidateLower
+            .split(Regex("[^a-z0-9]+"))
+            .filter { it.length >= 2 && it !in LABEL_STOP_WORDS }
+        if (candidateWords.isEmpty()) return ""
+        val promptWords = promptLower
+            .split(Regex("[^a-z0-9]+"))
+            .filter { it.isNotEmpty() }
+            .toSet()
+        return if (candidateWords.all { it in promptWords }) candidate else ""
+    }
+
+    fun parseDelayMinutes(text: String): Int? {
+        val match = DELAY_REGEX.find(text) ?: return null
+        val amount = match.groupValues[1].toIntOrNull()?.coerceAtLeast(1) ?: return null
+        val unit = match.groupValues[2].lowercase()
+        return if (unit.startsWith("h")) amount * 60 else amount
+    }
+
+    fun parseClockTime(text: String): ParsedClock? {
         val lower = text.lowercase()
-        val hasMorningHint = Regex("\\b(morning|tomorrow\\s+morning)\\b").containsMatchIn(lower)
+        val hasMorningHint = Regex("\\b(morning|tomorrow\\s+morning|tommorow\\s+morning)\\b").containsMatchIn(lower)
         val hasEveningHint = Regex("\\b(evening|tonight|night|afternoon)\\b").containsMatchIn(lower)
+
+        val halfPast = HALF_PAST_REGEX.find(text)
+        if (halfPast != null) {
+            val rawHour = halfPast.groupValues[1].toIntOrNull()
+            val meridiem = halfPast.groupValues[2].lowercase().replace(".", "")
+            if (rawHour != null) {
+                val hour = when {
+                    meridiem == "am" && rawHour in 1..12 -> if (rawHour == 12) 0 else rawHour
+                    meridiem == "pm" && rawHour in 1..12 -> if (rawHour == 12) 12 else rawHour + 12
+                    rawHour in 0..23 -> {
+                        if (hasEveningHint && rawHour in 1..11) rawHour + 12
+                        else if (hasMorningHint && rawHour == 12) 0
+                        else rawHour
+                    }
+                    else -> null
+                }
+                if (hour != null) return ParsedClock(hour, 30, halfPast.range)
+            }
+        }
 
         val candidates = TIME_TOKEN_REGEX.findAll(text).toList()
         for (match in candidates) {
@@ -718,10 +804,11 @@ object NeedleRouter {
             val minute = match.groupValues[2].toIntOrNull() ?: 0
             val meridiem = match.groupValues[3].lowercase().replace(".", "")
 
-            // Skip bare numbers without ':' or am/pm unless preceded by at/for.
+            // Skip bare numbers without separator or am/pm unless preceded by at/for or alone.
             if (!hasMinute && meridiem.isEmpty()) {
                 val prefix = text.substring(0, match.range.first).trimEnd().lowercase()
-                if (!prefix.endsWith("at") && !prefix.endsWith("for")) continue
+                val wholeIsNumber = text.trim() == match.value.trim()
+                if (!wholeIsNumber && !prefix.endsWith("at") && !prefix.endsWith("for")) continue
             }
             if (minute !in 0..59) continue
 
